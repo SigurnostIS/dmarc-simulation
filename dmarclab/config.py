@@ -1,10 +1,16 @@
-"""Loading and validating lab.toml."""
+"""Loading lab.toml and the fixed lab restrictions.
+
+All restrictions on where mail may be sent or fetched live in this module, so
+there is exactly one place to review them. They have no bypass option.
+"""
 
 from __future__ import annotations
 
 import ipaddress
 import re
+import socket
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -21,6 +27,9 @@ _LABEL = r"[a-z0-9_]([a-z0-9_-]{0,61}[a-z0-9])?"
 _HOSTNAME_RE = re.compile(rf"^(?=.{{1,253}}$){_LABEL}(\.{_LABEL})*$")
 _USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}$")
 _SERVICE_RE = re.compile(r"^[a-z0-9][a-z0-9@._-]*$")
+_LOCAL_PART_RE = re.compile(r"^[A-Za-z0-9!#$%&'*+/=?^_`{|}~.-]{1,64}$")
+
+Resolver = Callable[..., list[tuple[Any, ...]]]
 
 
 class DmarcLabError(Exception):
@@ -29,6 +38,10 @@ class DmarcLabError(Exception):
 
 class ConfigError(DmarcLabError):
     """lab.toml is missing, unreadable or invalid."""
+
+
+class LabRestrictionError(DmarcLabError):
+    """An operation would leave the isolated lab (domains or network)."""
 
 
 @dataclass(frozen=True)
@@ -52,6 +65,41 @@ class LabConfig:
     dkim_selector: str
     results_dir: Path
     vms: dict[str, VmConfig]
+
+    def mail_servers(self) -> list[VmConfig]:
+        return [vm for vm in self.vms.values() if vm.is_mail_server]
+
+    def mail_server(self, name: str) -> VmConfig:
+        """Return the configured mail server matching a hostname or IP."""
+        key = name.strip().lower().rstrip(".")
+        for vm in self.mail_servers():
+            if key in (vm.hostname, str(vm.ip)):
+                return vm
+        allowed = ", ".join(vm.hostname for vm in self.mail_servers())
+        raise LabRestrictionError(
+            f"'{name}' nije konfigurirani poslužitelj elektroničke pošte "
+            f"(dopušteno: {allowed})."
+        )
+
+    def mail_server_for_domain(self, domain: str) -> VmConfig:
+        for vm in self.mail_servers():
+            if vm.domain == domain:
+                return vm
+        raise LabRestrictionError(f"Za domenu '{domain}' nije konfiguriran poslužitelj.")
+
+    def mail_server_for_user(self, user: str) -> VmConfig:
+        matches = [vm for vm in self.mail_servers() if user in vm.mail_users]
+        if not matches:
+            raise LabRestrictionError(f"Korisnik '{user}' nije naveden u lab.toml.")
+        if len(matches) > 1:
+            raise DmarcLabError(
+                f"Korisnik '{user}' postoji na više poslužitelja; navedite --server."
+            )
+        return matches[0]
+
+    def trusted_authserv_ids(self) -> frozenset[str]:
+        """Hostnames whose Authentication-Results headers come from our own servers."""
+        return frozenset(vm.hostname for vm in self.mail_servers())
 
 
 # --------------------------------------------------------------------------
@@ -164,3 +212,63 @@ def _string_list(value: Any, where: str, pattern: re.Pattern[str]) -> tuple[str,
         if not pattern.match(item):
             raise ConfigError(f"{where}: neispravna vrijednost '{item}'.")
     return tuple(value)
+
+
+# --------------------------------------------------------------------------
+# Lab restrictions (central, no bypass)
+# --------------------------------------------------------------------------
+
+def check_lab_address(address: str) -> str:
+    """Validate a bare e-mail address and require a lab domain.
+
+    Returns the address with the domain lower-cased.
+    """
+    if not isinstance(address, str) or address.count("@") != 1:
+        raise LabRestrictionError(f"'{address}' nije valjana adresa elektroničke pošte.")
+    local, domain = address.strip().split("@")
+    domain = domain.lower()
+    if not _LOCAL_PART_RE.match(local) or not _HOSTNAME_RE.match(domain):
+        raise LabRestrictionError(f"'{address}' nije valjana adresa elektroničke pošte.")
+    if domain not in LAB_DOMAINS:
+        raise LabRestrictionError(
+            f"Adresa '{address}' nije u laboratorijskoj domeni "
+            f"({', '.join(sorted(LAB_DOMAINS))}). Slanje izvan laboratorija nije dopušteno."
+        )
+    return f"{local}@{domain}"
+
+
+def resolve_lab_server(
+    cfg: LabConfig,
+    name: str,
+    resolver: Resolver = socket.getaddrinfo,
+) -> tuple[VmConfig, str]:
+    """Resolve a mail server name and verify the result before any connection.
+
+    The name must belong to a configured mail server, and EVERY address it
+    resolves to must be inside the lab network and equal the configured IP.
+    The caller must connect to the returned IP, not re-resolve the name.
+    """
+    vm = cfg.mail_server(name)
+    try:
+        infos = resolver(name.strip().rstrip("."), None, type=socket.SOCK_STREAM)
+    except (socket.gaierror, UnicodeError) as exc:
+        raise DmarcLabError(f"Ime '{name}' nije moguće razriješiti: {exc}") from None
+
+    addresses = {info[4][0] for info in infos}
+    if not addresses:
+        raise DmarcLabError(f"Ime '{name}' nije razriješeno ni u jednu adresu.")
+
+    for address in sorted(addresses):
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError:
+            raise LabRestrictionError(f"'{name}' je razriješen u neispravnu adresu '{address}'.") from None
+        if ip not in LAB_NETWORK:
+            raise LabRestrictionError(
+                f"'{name}' je razriješen u {ip}, što nije unutar laboratorijske mreže {LAB_NETWORK}."
+            )
+        if ip != vm.ip:
+            raise LabRestrictionError(
+                f"'{name}' je razriješen u {ip}, a u lab.toml je za {vm.hostname} navedeno {vm.ip}."
+            )
+    return vm, str(vm.ip)

@@ -1,3 +1,4 @@
+import socket
 import tomllib
 from pathlib import Path
 
@@ -6,9 +7,18 @@ import pytest
 from dmarclab.config import (
     DEFAULT_CONFIG_PATH,
     ConfigError,
+    LabRestrictionError,
+    check_lab_address,
     load_config,
     parse_config,
+    resolve_lab_server,
 )
+
+
+def fake_resolver(*addresses):
+    def resolver(host, port, type=0):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, 0)) for address in addresses]
+    return resolver
 
 
 @pytest.fixture
@@ -37,4 +47,24 @@ def test_invalid_config_is_rejected(change, message):
     change(data)
     with pytest.raises(ConfigError, match=message):
         parse_config(data, base_dir=Path("."))
+
+
+def test_check_lab_address():
+    assert check_lab_address("korisnik@PRIMATELJ.test") == "korisnik@primatelj.test"
+    for bad in ("victim@gmail.com", "korisnik@primatelj.test.evil.com", "a@b@primatelj.test",
+                "korisnik@primatelj.test\r\nBcc: x@gmail.com", "no-at-sign"):
+        with pytest.raises(LabRestrictionError):
+            check_lab_address(bad)
+
+
+def test_resolve_lab_server_checks_resolved_ip(cfg):
+    vm, ip = resolve_lab_server(cfg, "mail.primatelj.test", fake_resolver("192.168.50.20"))
+    assert (vm.role, ip) == ("receiver", "192.168.50.20")
+
+    with pytest.raises(LabRestrictionError, match="laboratorijske mreže"):
+        resolve_lab_server(cfg, "mail.primatelj.test", fake_resolver("192.168.50.20", "203.0.113.7"))
+    with pytest.raises(LabRestrictionError, match="lab.toml"):
+        resolve_lab_server(cfg, "mail.primatelj.test", fake_resolver("192.168.50.10"))
+    with pytest.raises(LabRestrictionError, match="konfigurirani poslužitelj"):
+        resolve_lab_server(cfg, "smtp.gmail.com", fake_resolver("192.168.50.20"))
 

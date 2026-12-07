@@ -78,3 +78,61 @@ interaktivno. Lozinke se ne zapisuju u izlaz ni u JSON datoteke.
 IMAPS veza koristi se **bez provjere TLS certifikata** (kao `curl -k` u
 README.md). Pri svakom spajanju ispisuje se upozorenje. To je prihvatljivo
 samo u izoliranom laboratoriju.
+
+### Tumačenje izlaza naredbe `status`
+
+- **OK** – stanje je očekivano.
+- **INFO** – informacija, nije greška. Primjeri: OpenDKIM i OpenDMARC su u
+  ovoj fazi namjerno zaustavljeni; SPF, DKIM i DMARC zapisi još nisu objavljeni.
+- **UPOZORENJE** – uloga stroja nije potvrđena (ime ili IP adresa ne
+  odgovaraju `lab.toml`). Provjera servisa se tada preskače.
+- **GREŠKA** – nešto što bi trebalo raditi ne radi.
+
+DNS rezultati razlikuju tri slučaja:
+
+- **pronađen** – poslužitelj je vratio zapis traženog tipa;
+- **nije pronađen** – poslužitelj je potvrdio da zapis ne postoji
+  (NXDOMAIN ili NOERROR bez odgovora / NODATA);
+- **greška pri DNS upitu** – nema upotrebljivog odgovora (istek vremena,
+  SERVFAIL, REFUSED, `dig` nije instaliran). To **nije** dokaz da zapis ne postoji.
+
+### Rezultati provjere autentičnosti
+
+`mail fetch` i `mail analyze` prikazuju rezultate iz zaglavlja
+`Authentication-Results` koja je zapisao poslužitelj. To su **promatrani**
+rezultati poslužitelja; aplikacija ne računa SPF, DKIM ni DMARC lokalno.
+Zaglavlje čiji authserv-id nije naš poslužitelj označava se kao
+**NEPOUZDANO**, jer ga je mogao umetnuti pošiljatelj.
+
+U fazi 1 milteri nisu aktivni, pa poruke još ne sadrže ta zaglavlja.
+
+Uz `--save` rezultat se sprema u `results/` (direktorij nije dio Gita).
+
+### Provjera faze 1 u laboratoriju
+
+1. Na sva tri stroja: `python3 -m dmarclab status`
+   - uloga mora biti prepoznata (OK);
+   - očekivani servisi aktivni; opendkim/opendmarc prikazani kao INFO;
+   - A, MX i PTR zapisi pronađeni; SPF/DKIM/DMARC „nije pronađen“ (INFO);
+   - portovi 25, 143, 993 dostupni na oba poslužitelja.
+2. Na Testeru: `python3 -m dmarclab dns show tvrtka.test --type MX`
+3. Na Testeru:
+   ```
+   python3 -m dmarclab mail send --from zaposlenik@tvrtka.test --to korisnik@primatelj.test
+   python3 -m dmarclab mail fetch --user korisnik --last 1 --save
+   ```
+   Poruka mora biti prihvaćena (250) i vidljiva u sandučiću.
+4. Provjera ograničenja (mora završiti greškom bez spajanja):
+   ```
+   python3 -m dmarclab mail send --from zaposlenik@tvrtka.test --to netko@example.com
+   python3 -m dmarclab mail fetch --user korisnik --server imap.example.com
+   ```
+
+### Testovi (Windows, razvojno okruženje)
+
+```
+python -m venv .venv
+.venv\Scripts\python -m pip install pytest
+.venv\Scripts\python -m pytest
+.venv\Scripts\python -m pytest tests/test_config.py::test_check_lab_address
+```

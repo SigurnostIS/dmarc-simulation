@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import ipaddress
 import re
+import tempfile
 from dataclasses import dataclass
 from datetime import date
 from enum import Enum
+from pathlib import Path
 
 from . import system
 from .config import DmarcLabError, LabConfig
@@ -221,6 +223,76 @@ def set_managed_block(
             )
 
     return "".join(before + block + after)
+
+
+# --------------------------------------------------------------------------
+# Publishing zone changes (Receiver only; the caller checks the VM role)
+# --------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class ZoneChange:
+    domain: str
+    path: Path
+    old_text: str
+    new_text: str
+    new_serial: int
+
+    @property
+    def changed(self) -> bool:
+        return self.old_text != self.new_text
+
+
+def plan_zone_block(
+    domain: str,
+    path: Path,
+    block_name: str,
+    records: list[str],
+    exclusive_token: str | None,
+    today: date | None = None,
+) -> ZoneChange:
+    """Compute the new zone text without touching any file.
+
+    If the block already has these records, nothing changes: no new serial.
+    """
+    journal = path.with_name(path.name + ".jnl")
+    if journal.exists():
+        raise ZoneEditError(f"Postoji {journal}: zona koristi dinamička ažuriranja i ne smije se mijenjati ručno.")
+    try:
+        old_text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ZoneEditError(f"Datoteku zone {path} nije moguće pročitati: {exc}") from None
+
+    edited = set_managed_block(old_text, block_name, records, exclusive_token)
+    old_serial = find_soa_serial(old_text)
+    if edited == old_text:
+        return ZoneChange(domain, path, old_text, old_text, old_serial)
+    serial = next_serial(old_serial, today or date.today())
+    return ZoneChange(domain, path, old_text, set_soa_serial(edited, serial), serial)
+
+
+def plan_spf_publish(cfg: LabConfig, today: date | None = None) -> ZoneChange:
+    """Planned change that publishes the SPF record in the Sender domain's zone."""
+    domain = cfg.vms["sender"].domain
+    if domain is None or domain not in cfg.zones:
+        raise ZoneEditError(f"Datoteka zone za domenu '{domain}' nije navedena u [zones] u lab.toml.")
+    record = txt_record("@", build_spf_record(cfg))
+    return plan_zone_block(domain, Path(str(cfg.zones[domain])), "spf", [record], "v=spf1", today)
+
+
+def check_zone(domain: str, path: Path) -> None:
+    """Validate a zone file with named-checkzone; raise if BIND would reject it."""
+    result = system.run(["named-checkzone", domain, str(path)])
+    if result.returncode != 0:
+        output = (result.stdout + result.stderr).strip()
+        raise ZoneEditError(f"named-checkzone je odbio zonu {domain} ({path}):\n{output}")
+
+
+def validate_candidate(change: ZoneChange) -> None:
+    """Check the NEW zone text in a temporary file, before the live file is touched."""
+    with tempfile.TemporaryDirectory() as tmp:
+        candidate = Path(tmp) / change.path.name
+        candidate.write_text(change.new_text, encoding="utf-8", newline="\n")
+        check_zone(change.domain, candidate)
 
 
 # --------------------------------------------------------------------------

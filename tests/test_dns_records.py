@@ -4,17 +4,21 @@ from pathlib import Path
 
 import pytest
 
+from dmarclab import dns_records, system
 from dmarclab.config import DEFAULT_CONFIG_PATH, load_config, parse_config
 from dmarclab.dns_records import (
+    LookupResult,
     LookupStatus,
     ZoneEditError,
     build_spf_record,
     find_soa_serial,
     next_serial,
     parse_dig_output,
+    plan_zone_block,
     set_managed_block,
     set_soa_serial,
     txt_record,
+    validate_candidate,
 )
 
 # Synthetic zone with the same structure as the lab's tvrtka.test zone (not a copy of it).
@@ -124,3 +128,65 @@ def test_managed_block_is_appended_replaced_and_idempotent():
 def test_unsafe_zone_edits_are_refused(zone, records, message):
     with pytest.raises(ZoneEditError, match=message):
         set_managed_block(zone, "spf", records, exclusive_token="v=spf1")
+
+
+# --- Publishing: named-checkzone, rndc and dig are replaced by stand-ins ---
+
+TODAY = date(2026, 12, 7)
+
+
+@pytest.fixture
+def zone_file(tmp_path):
+    path = tmp_path / "db.tvrtka.test"
+    path.write_text(ZONE, encoding="utf-8", newline="\n")
+    return path
+
+
+@pytest.fixture
+def fake_tools(monkeypatch):
+    """Record every command; let a test choose which commands fail and what DNS serves."""
+    state = {"calls": [], "fail": {}, "served_serial": None, "served_txt": ()}
+
+    def fake_run(args, timeout=15):
+        state["calls"].append(args[0])
+        failures = state["fail"].get(args[0], 0)
+        if failures:
+            state["fail"][args[0]] = failures - 1
+        return system.CommandResult(tuple(args), 1 if failures else 0, "", "fake failure" if failures else "")
+
+    def fake_lookup(server, name, rtype):
+        if rtype == "SOA":
+            value = f"ns.tvrtka.test. hostmaster.tvrtka.test. {state['served_serial']} 7200 900 604800 120"
+            return LookupResult(name, rtype, LookupStatus.FOUND, (value,), "NOERROR")
+        return LookupResult(name, rtype, LookupStatus.FOUND, tuple(state["served_txt"]), "NOERROR")
+
+    monkeypatch.setattr(system, "run", fake_run)
+    monkeypatch.setattr(dns_records, "lookup", fake_lookup)
+    return state
+
+
+def plan(zone_file):
+    return plan_zone_block("tvrtka.test", zone_file, "spf", [SPF_LINE], "v=spf1", TODAY)
+
+
+def test_plan_bumps_serial_only_when_the_block_changes(zone_file):
+    change = plan(zone_file)
+    assert change.changed and change.new_serial == 2026120701
+    assert change.new_text == set_soa_serial(ZONE + SPF_BLOCK, 2026120701)
+    assert zone_file.read_text(encoding="utf-8") == ZONE          # planning never writes
+
+    zone_file.write_text(change.new_text, encoding="utf-8", newline="\n")
+    again = plan(zone_file)
+    assert not again.changed and again.new_serial == 2026120701   # no second serial bump
+
+    (zone_file.parent / "db.tvrtka.test.jnl").write_text("journal", encoding="utf-8")
+    with pytest.raises(ZoneEditError, match="dinamička ažuriranja"):
+        plan(zone_file)
+
+
+def test_invalid_candidate_is_rejected_before_the_live_file_is_touched(zone_file, fake_tools):
+    fake_tools["fail"]["named-checkzone"] = 1
+    with pytest.raises(ZoneEditError, match="named-checkzone je odbio"):
+        validate_candidate(plan(zone_file))
+    assert zone_file.read_text(encoding="utf-8") == ZONE
+

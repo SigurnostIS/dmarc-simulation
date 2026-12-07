@@ -16,6 +16,7 @@ from __future__ import annotations
 import ipaddress
 import re
 import tempfile
+import time
 from dataclasses import dataclass
 from datetime import date
 from enum import Enum
@@ -293,6 +294,70 @@ def validate_candidate(change: ZoneChange) -> None:
         candidate = Path(tmp) / change.path.name
         candidate.write_text(change.new_text, encoding="utf-8", newline="\n")
         check_zone(change.domain, candidate)
+
+
+def apply_zone_change(
+    change: ZoneChange,
+    backup_root: Path,
+    dns_server: str,
+    verify_name: str,
+    verify_value: str,
+    attempts: int = 5,
+    delay: float = 1.0,
+) -> Path:
+    """Back up, write, validate, reload and verify; restore the backup on any failure.
+
+    Returns the backup path. The live file is written in place, so BIND keeps
+    its owner and permissions.
+    """
+    backup = system.backup_file(change.path, backup_root)
+    try:
+        _write_in_place(change.path, change.new_text.encode("utf-8"))
+        check_zone(change.domain, change.path)
+        _rndc_reload(change.domain)
+        _wait_until_served(dns_server, change.domain, change.new_serial, verify_name, verify_value, attempts, delay)
+    except (DmarcLabError, OSError) as exc:
+        try:
+            _write_in_place(change.path, backup.read_bytes())
+            _rndc_reload(change.domain)
+        except (DmarcLabError, OSError) as restore_exc:
+            raise ZoneEditError(
+                f"Izmjena nije uspjela ({exc}) i VRAĆANJE NIJE USPJELO ({restore_exc}). "
+                f"Ručno vratite {change.path} iz sigurnosne kopije {backup}."
+            ) from None
+        raise ZoneEditError(f"Izmjena nije uspjela, izvorna zona vraćena je iz {backup}. Razlog: {exc}") from None
+    return backup
+
+
+def _write_in_place(path: Path, content: bytes) -> None:
+    with path.open("r+b") as handle:
+        handle.seek(0)
+        handle.write(content)
+        handle.truncate()
+
+
+def _rndc_reload(domain: str) -> None:
+    result = system.run(["rndc", "reload", domain])
+    if result.returncode != 0:
+        raise ZoneEditError(f"rndc reload {domain} nije uspio: {(result.stdout + result.stderr).strip()}")
+
+
+def _wait_until_served(
+    server: str, domain: str, serial: int, name: str, value: str, attempts: int, delay: float
+) -> None:
+    """Wait until BIND serves the new serial and the expected TXT value."""
+    for attempt in range(attempts):
+        soa = lookup(server, domain, "SOA")
+        txt = lookup(server, name, "TXT")
+        served_serial = soa.values[0].split()[2] if soa.status is LookupStatus.FOUND and soa.values else None
+        if served_serial == str(serial) and value in txt.values:
+            return
+        if attempt < attempts - 1:
+            time.sleep(delay)
+    raise ZoneEditError(
+        f"Nakon ponovnog učitavanja DNS poslužitelj ne poslužuje očekivani zapis "
+        f"(serijski broj {serial}, TXT '{value}' za {name})."
+    )
 
 
 # --------------------------------------------------------------------------

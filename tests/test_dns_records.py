@@ -10,6 +10,7 @@ from dmarclab.dns_records import (
     LookupResult,
     LookupStatus,
     ZoneEditError,
+    apply_zone_change,
     build_spf_record,
     find_soa_serial,
     next_serial,
@@ -133,6 +134,7 @@ def test_unsafe_zone_edits_are_refused(zone, records, message):
 # --- Publishing: named-checkzone, rndc and dig are replaced by stand-ins ---
 
 TODAY = date(2026, 12, 7)
+SPF_VALUE = "v=spf1 ip4:192.168.50.10 -all"
 
 
 @pytest.fixture
@@ -169,6 +171,11 @@ def plan(zone_file):
     return plan_zone_block("tvrtka.test", zone_file, "spf", [SPF_LINE], "v=spf1", TODAY)
 
 
+def apply(change, tmp_path):
+    return apply_zone_change(change, tmp_path / "backups", "192.168.50.20", "tvrtka.test", SPF_VALUE,
+                             attempts=2, delay=0)
+
+
 def test_plan_bumps_serial_only_when_the_block_changes(zone_file):
     change = plan(zone_file)
     assert change.changed and change.new_serial == 2026120701
@@ -190,3 +197,33 @@ def test_invalid_candidate_is_rejected_before_the_live_file_is_touched(zone_file
         validate_candidate(plan(zone_file))
     assert zone_file.read_text(encoding="utf-8") == ZONE
 
+
+def test_apply_writes_reloads_verifies_and_keeps_a_backup(zone_file, fake_tools, tmp_path):
+    change = plan(zone_file)
+    fake_tools.update(served_serial=change.new_serial, served_txt=(SPF_VALUE,))
+
+    backup = apply(change, tmp_path)
+    assert zone_file.read_text(encoding="utf-8") == change.new_text
+    assert backup.read_text(encoding="utf-8") == ZONE
+    assert fake_tools["calls"] == ["named-checkzone", "rndc"]
+
+
+@pytest.mark.parametrize("failure", ["named-checkzone", "rndc", "not served"])
+def test_apply_restores_the_backup_on_any_failure(zone_file, fake_tools, tmp_path, failure):
+    change = plan(zone_file)
+    if failure == "not served":
+        fake_tools.update(served_serial=2026010501, served_txt=())    # BIND still serves the old zone
+    else:
+        fake_tools["fail"][failure] = 1
+        fake_tools.update(served_serial=change.new_serial, served_txt=(SPF_VALUE,))
+
+    with pytest.raises(ZoneEditError, match="izvorna zona vraćena"):
+        apply(change, tmp_path)
+    assert zone_file.read_text(encoding="utf-8") == ZONE
+    assert fake_tools["calls"][-1] == "rndc"                       # BIND reloaded the restored zone
+
+
+def test_failed_restore_points_to_the_backup(zone_file, fake_tools, tmp_path):
+    fake_tools["fail"]["rndc"] = 2                                 # reload fails, and so does the restore reload
+    with pytest.raises(ZoneEditError, match="VRAĆANJE NIJE USPJELO.*sigurnosne kopije"):
+        apply(plan(zone_file), tmp_path)

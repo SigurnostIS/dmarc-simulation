@@ -1,0 +1,186 @@
+"""Command-line interface: python3 -m dmarclab <naredba> ..."""
+
+from __future__ import annotations
+
+import argparse
+import getpass
+import logging
+import os
+import sys
+from email.message import Message
+from pathlib import Path
+
+from . import auth_results, dns_records, mail, system
+from .config import DEFAULT_CONFIG_PATH, DmarcLabError, LabConfig, load_config
+
+PASSWORD_ENV = "DMARCLAB_PASSWORD"
+
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_NOT_FOUND = 2
+
+
+def cmd_status(cfg: LabConfig, args: argparse.Namespace) -> int:
+    lines = system.status(cfg) + dns_records.status(cfg)
+    for line in lines:
+        print(f"[{line.level:<10}] {line.category}: {line.message}")
+    errors = sum(line.level == system.ERROR for line in lines)
+    print(f"\nUkupno grešaka: {errors}")
+    return EXIT_ERROR if errors else EXIT_OK
+
+
+def cmd_dns_show(cfg: LabConfig, args: argparse.Namespace) -> int:
+    name = args.name
+    if args.type == "PTR":
+        try:
+            name = dns_records.reverse_name(name)
+        except ValueError:
+            pass  # already a reverse name such as 10.50.168.192.in-addr.arpa
+    if name.startswith("-"):
+        raise DmarcLabError(f"Neispravno DNS ime: '{name}'")
+
+    result = dns_records.lookup(str(cfg.dns_server), name, args.type)
+    print(f"{result.rtype} {result.name} @ {cfg.dns_server}: {result.status.value} ({result.detail})")
+    for value in result.values:
+        print(f"  {value}")
+    if result.status is dns_records.LookupStatus.FOUND:
+        return EXIT_OK
+    if result.status is dns_records.LookupStatus.NOT_FOUND:
+        return EXIT_NOT_FOUND
+    return EXIT_ERROR
+
+
+def cmd_mail_send(cfg: LabConfig, args: argparse.Namespace) -> int:
+    outcome = mail.send(
+        cfg,
+        args.sender,
+        args.to,
+        envelope_from=args.envelope_from,
+        server=args.server,
+        subject=args.subject,
+        body=args.body,
+    )
+    print(f"SMTP poslužitelj: {outcome.server} ({outcome.ip})")
+    print(f"Message-ID: {outcome.message_id}")
+    for step in outcome.steps:
+        print(f"  {step.command:<45} → {step.code} {step.reply}")
+    if outcome.accepted:
+        print("Rezultat: poslužitelj je PRIHVATIO poruku.")
+        return EXIT_OK
+    print("Rezultat: poslužitelj NIJE prihvatio poruku (vidi SMTP odgovor iznad).")
+    return EXIT_ERROR
+
+
+def cmd_mail_fetch(cfg: LabConfig, args: argparse.Namespace) -> int:
+    def password_provider() -> str:
+        return os.environ.get(PASSWORD_ENV) or getpass.getpass(f"Lozinka za korisnika {args.user}: ")
+
+    server, messages = mail.fetch(cfg, args.user, password_provider, server=args.server, last=args.last)
+
+    if not messages:
+        print(f"Sandučić {args.user}@{server} je prazan.")
+        return EXIT_OK
+
+    trusted = cfg.trusted_authserv_ids()
+    for item in messages:
+        headers = auth_results.parse_message(item.message)
+        _print_message(f"UID {item.uid}", item.message, headers, trusted)
+        if args.save:
+            record = auth_results.message_record(
+                item.message, headers, trusted, server=server, mailbox=args.user, uid=item.uid
+            )
+            path = auth_results.save_record(cfg.results_dir, record, f"{args.user}_uid{item.uid}")
+            print(f"  Spremljeno: {path}")
+    return EXIT_OK
+
+
+def cmd_mail_analyze(cfg: LabConfig, args: argparse.Namespace) -> int:
+    path: Path = args.file
+    try:
+        message = auth_results.parse_raw_message(path.read_bytes())
+    except OSError as exc:
+        raise DmarcLabError(f"Datoteku '{path}' nije moguće pročitati: {exc}") from None
+    headers = auth_results.parse_message(message)
+    _print_message(str(path), message, headers, cfg.trusted_authserv_ids())
+    return EXIT_OK
+
+
+def _print_message(
+    label: str,
+    message: Message,
+    headers: list[auth_results.AuthResultsHeader],
+    trusted: frozenset[str],
+) -> None:
+    print(f"\n=== {label} ===")
+    for name in ("From", "To", "Subject", "Date", "Message-ID"):
+        print(f"  {name}: {message.get(name, '')}")
+    for line in auth_results.format_summary(headers, trusted):
+        print(line)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python3 -m dmarclab",
+        description="Upravljanje SPF, DKIM i DMARC mehanizmima u laboratoriju DMARC-LAB.",
+    )
+    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH,
+                        help="putanja do lab.toml (zadano: %(default)s)")
+    parser.add_argument("-v", "--verbose", action="store_true", help="detaljniji ispis")
+    commands = parser.add_subparsers(dest="command", required=True, metavar="naredba")
+
+    status = commands.add_parser("status", help="stanje ovog stroja, servisa, mreže i DNS zapisa")
+    status.set_defaults(func=cmd_status)
+
+    dns = commands.add_parser("dns", help="DNS upiti prema laboratorijskom DNS poslužitelju")
+    dns_commands = dns.add_subparsers(dest="dns_command", required=True, metavar="naredba")
+    show = dns_commands.add_parser("show", help="prikaži DNS zapis")
+    show.add_argument("name", help="DNS ime (za PTR može i IP adresa)")
+    show.add_argument("--type", default="A", type=str.upper, choices=dns_records.RECORD_TYPES,
+                      help="vrsta zapisa (zadano: A)")
+    show.set_defaults(func=cmd_dns_show)
+
+    mail_parser = commands.add_parser("mail", help="slanje, dohvat i analiza poruka")
+    mail_commands = mail_parser.add_subparsers(dest="mail_command", required=True, metavar="naredba")
+
+    send = mail_commands.add_parser("send", help="pošalji testnu poruku laboratorijskom poslužitelju")
+    send.add_argument("--from", dest="sender", required=True, help="adresa u zaglavlju From")
+    send.add_argument("--envelope-from", help="adresa omotnice (MAIL FROM); zadano: ista kao --from")
+    send.add_argument("--to", required=True, action="append", help="primatelj (može se navesti više puta)")
+    send.add_argument("--server", help="SMTP poslužitelj; zadano: poslužitelj domene prvog primatelja")
+    send.add_argument("--subject", default="DMARC lab test", help="predmet poruke")
+    send.add_argument("--body", default="Testna poruka laboratorija DMARC-LAB.\n", help="tekst poruke")
+    send.set_defaults(func=cmd_mail_send)
+
+    fetch = mail_commands.add_parser("fetch", help="dohvati poruke putem IMAPS-a i prikaži rezultate provjere")
+    fetch.add_argument("--user", required=True, help="korisnik iz lab.toml (npr. korisnik)")
+    fetch.add_argument("--server", help="IMAP poslužitelj; zadano: poslužitelj na kojem je korisnik")
+    fetch.add_argument("--last", type=int, default=5, help="broj posljednjih poruka (zadano: 5)")
+    fetch.add_argument("--save", action="store_true", help="spremi rezultate kao JSON u results/")
+    fetch.set_defaults(func=cmd_mail_fetch)
+
+    analyze = mail_commands.add_parser("analyze", help="analiziraj spremljenu poruku (.eml)")
+    analyze.add_argument("file", type=Path, help="putanja do .eml datoteke")
+    analyze.set_defaults(func=cmd_mail_analyze)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.WARNING,
+        format="%(levelname)s %(name)s: %(message)s",
+    )
+    try:
+        cfg = load_config(args.config)
+        return args.func(cfg, args)
+    except DmarcLabError as exc:
+        print(f"Greška: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    except KeyboardInterrupt:
+        print("\nPrekinuto.", file=sys.stderr)
+        return EXIT_ERROR
+
+
+if __name__ == "__main__":
+    sys.exit(main())

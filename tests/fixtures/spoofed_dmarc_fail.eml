@@ -1,0 +1,19 @@
+Return-Path: <direktor@tvrtka.test>
+Authentication-Results: mail.primatelj.test; dmarc=fail (p=reject dis=none)
+ header.from=tvrtka.test
+Authentication-Results: mail.primatelj.test;
+	dkim=none; dkim-atps=neutral
+Authentication-Results: mail.primatelj.test; spf=fail
+ smtp.mailfrom=tvrtka.test (client IP 192.168.50.30 not authorized)
+Authentication-Results: attacker.example; dmarc=pass header.from=tvrtka.test
+Received: from tester.primatelj.test (tester.primatelj.test [192.168.50.30])
+	by mail.primatelj.test (Postfix) with ESMTP id 4ABC123
+	for <korisnik@primatelj.test>; Mon, 7 Dec 2026 15:00:00 +0100 (CET)
+From: direktor@tvrtka.test
+To: korisnik@primatelj.test
+Subject: Hitna uplata
+Date: Mon, 7 Dec 2026 15:00:00 +0100
+Message-ID: <test-1@tvrtka.test>
+Content-Type: text/plain; charset="utf-8"
+
+Testna lažirana poruka (laboratorij).

@@ -1,4 +1,9 @@
+from pathlib import Path
+
 from dmarclab import auth_results
+
+FIXTURES = Path(__file__).parent / "fixtures"
+TRUSTED = frozenset({"mail.primatelj.test", "mail.tvrtka.test"})
 
 
 def test_parse_header_with_multiple_methods_and_comments():
@@ -20,3 +25,17 @@ def test_parse_header_none_and_reason():
     assert header.results[0].reason == "signature verification failed"
     assert header.results[0].properties == {"header.d": "tvrtka.test"}
 
+
+def test_parse_message_marks_forged_header_untrusted():
+    message = auth_results.parse_raw_message((FIXTURES / "spoofed_dmarc_fail.eml").read_bytes())
+    headers = auth_results.parse_message(message)
+
+    observed = {(h.authserv_id, r.method, r.result) for h in headers for r in h.results}
+    assert ("mail.primatelj.test", "dmarc", "fail") in observed
+    assert ("mail.primatelj.test", "spf", "fail") in observed
+    assert ("mail.primatelj.test", "dkim", "none") in observed
+
+    record = auth_results.message_record(message, headers, TRUSTED, mailbox="korisnik")
+    trust = {(h["authserv_id"], h["trusted"]) for h in record["authentication_results"]}
+    assert ("attacker.example", False) in trust
+    assert ("mail.primatelj.test", True) in trust

@@ -1,0 +1,38 @@
+# Konfiguracija laboratorija DMARC-LAB.
+#
+# Ne upisivati lozinke u ovu datoteku. Lozinka za IMAP čita se iz varijable
+# okruženja DMARCLAB_PASSWORD ili se unosi interaktivno.
+#
+# Dopuštena mreža (192.168.50.0/24) i dopuštene domene (tvrtka.test,
+# primatelj.test) fiksno su zadane u kodu (dmarclab/config.py) i ne mogu se
+# proširiti izmjenom ove datoteke.
+
+dns_server = "192.168.50.20"
+dkim_selector = "mail"
+
+# Relativna putanja računa se od direktorija u kojem se nalazi lab.toml.
+results_dir = "results"
+
+[vms.sender]
+hostname = "mail.tvrtka.test"
+ip = "192.168.50.10"
+domain = "tvrtka.test"
+mail_users = ["zaposlenik", "direktor", "reports"]
+# Servisi koji moraju biti aktivni u ovoj fazi projekta.
+services_active = ["postfix", "dovecot"]
+# Servisi koji su instalirani, ali namjerno zaustavljeni u ovoj fazi.
+services_inactive = ["opendkim"]
+
+[vms.receiver]
+hostname = "mail.primatelj.test"
+ip = "192.168.50.20"
+domain = "primatelj.test"
+mail_users = ["korisnik"]
+services_active = ["postfix", "dovecot", "named", "mariadb"]
+services_inactive = ["opendkim", "opendmarc"]
+
+[vms.tester]
+hostname = "tester.primatelj.test"
+ip = "192.168.50.30"
+services_active = []
+services_inactive = []

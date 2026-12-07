@@ -228,3 +228,30 @@ ručno iz navedene sigurnosne kopije:
 sudo cp <sigurnosna kopija> /etc/bind/db.tvrtka.test
 sudo rndc reload tvrtka.test
 ```
+
+### Provjera faze 2 u laboratoriju
+
+1. Receiver: `python3 -B -m dmarclab spf publish` – prikazuje diff i ništa ne
+   mijenja.
+2. Receiver: `sudo python3 -B -m dmarclab spf publish --apply` – nakon potvrde
+   ispisuje novi serijski broj i putanju sigurnosne kopije.
+3. Tester:
+   ```
+   python3 -m dmarclab dns show tvrtka.test --type TXT
+   python3 -m dmarclab status
+   ```
+   TXT zapis mora biti `v=spf1 ip4:192.168.50.10 -all`, a u `status` ispisu
+   redak „DNS SPF“ mora biti OK.
+4. Receiver: ponovno `python3 -B -m dmarclab spf publish` – poruka
+   „Nema promjene“.
+5. Tester ili Sender: `python3 -B -m dmarclab spf publish` – mora biti odbijeno
+   jer stroj nije Receiver.
+6. Tester: `dns show tvrtka.test --type MX` i `dns show mail.tvrtka.test` –
+   postojeći zapisi su nepromijenjeni.
+
+Napomena: nakon objave, poruke koje Tester šalje s adresom omotnice u domeni
+`tvrtka.test` neće proći SPF, jer Tester nije ovlašteni pošiljatelj. To je
+očekivani scenarij lažiranja. SPF se stvarno primjenjuje na dolaznu poštu tek
+kada OpenDMARC postane aktivan (faza 4).
+
+Jedinični testovi (Windows): `python -m pytest` – 56 prolaza.

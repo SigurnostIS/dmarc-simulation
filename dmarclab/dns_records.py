@@ -18,6 +18,8 @@ from dataclasses import dataclass
 from enum import Enum
 
 from . import system
+from .config import LabConfig
+from .system import ERROR, INFO, OK, StatusLine
 
 RECORD_TYPES = ("A", "AAAA", "MX", "TXT", "PTR", "NS", "SOA", "CNAME")
 
@@ -93,3 +95,54 @@ def _rdata(rtype: str, rdata: str) -> str:
 
 def reverse_name(ip: str) -> str:
     return ipaddress.ip_address(ip).reverse_pointer
+
+
+# --------------------------------------------------------------------------
+# Status
+# --------------------------------------------------------------------------
+
+def status(cfg: LabConfig) -> list[StatusLine]:
+    """Basic DNS records (must exist) and authentication records (may be absent in Phase 1)."""
+    server = str(cfg.dns_server)
+    lines: list[StatusLine] = []
+
+    for vm in cfg.mail_servers():
+        assert vm.domain is not None
+        lines.append(_required(lookup(server, vm.hostname, "A")))
+        lines.append(_required(lookup(server, vm.domain, "MX")))
+        lines.append(_required(lookup(server, reverse_name(str(vm.ip)), "PTR")))
+
+    sender_domain = cfg.vms["sender"].domain
+    if sender_domain is not None:
+        checks = (
+            ("SPF", sender_domain, "v=spf1"),
+            ("DKIM", f"{cfg.dkim_selector}._domainkey.{sender_domain}", "v=DKIM1"),
+            ("DMARC", f"_dmarc.{sender_domain}", "v=DMARC1"),
+        )
+        for label, name, prefix in checks:
+            lines.append(_auth_record(label, lookup(server, name, "TXT"), prefix))
+    return lines
+
+
+def _required(result: LookupResult) -> StatusLine:
+    text = f"{result.rtype} {result.name}: {result.status.value}"
+    if result.status is LookupStatus.FOUND:
+        return StatusLine(OK, "DNS", f"{text} → {', '.join(result.values)}")
+    return StatusLine(ERROR, "DNS", f"{text} ({result.detail})")
+
+
+def _auth_record(label: str, result: LookupResult, prefix: str) -> StatusLine:
+    category = f"DNS {label}"
+    if result.status is LookupStatus.ERROR:
+        return StatusLine(ERROR, category, f"{result.name}: {result.status.value} ({result.detail})")
+    if result.status is LookupStatus.NOT_FOUND:
+        return StatusLine(INFO, category, f"{result.name}: {result.status.value} ({result.detail}) – još nije objavljen")
+
+    matching = [value for value in result.values if value.lower().startswith(prefix.lower())]
+    if matching:
+        return StatusLine(OK, category, f"{result.name}: {LookupStatus.FOUND.value} → {' | '.join(matching)}")
+    return StatusLine(
+        INFO,
+        category,
+        f"{result.name}: TXT zapisi postoje, ali nijedan ne počinje s '{prefix}' – {label} zapis nije objavljen",
+    )

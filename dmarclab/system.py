@@ -1,14 +1,25 @@
-"""Running local commands."""
+"""Running local commands and read-only system status checks.
+
+Phase 1 is strictly read-only: nothing here changes the VM. Backup, diff,
+confirmation and restore helpers are added in Phase 2.
+"""
 
 from __future__ import annotations
 
 import logging
+import socket
 import subprocess
 from dataclasses import dataclass
 
-from .config import DmarcLabError
+from .config import DmarcLabError, Identity, LabConfig, detect_role
 
 log = logging.getLogger(__name__)
+
+# Status levels (Croatian labels are shown to the user).
+OK = "OK"
+INFO = "INFO"
+WARNING = "UPOZORENJE"
+ERROR = "GREŠKA"
 
 
 class CommandError(DmarcLabError):
@@ -21,6 +32,13 @@ class CommandResult:
     returncode: int
     stdout: str
     stderr: str
+
+
+@dataclass(frozen=True)
+class StatusLine:
+    level: str
+    category: str
+    message: str
 
 
 def run(args: list[str], timeout: float = 15) -> CommandResult:
@@ -42,3 +60,67 @@ def run(args: list[str], timeout: float = 15) -> CommandResult:
         raise CommandError(f"Naredba '{' '.join(args)}' nije završila unutar {timeout} s.") from None
     return CommandResult(tuple(args), proc.returncode, proc.stdout, proc.stderr)
 
+
+def local_identity(cfg: LabConfig) -> Identity:
+    hostnames = {socket.gethostname(), socket.getfqdn()}
+    result = run(["hostname", "-I"])
+    if result.returncode != 0:
+        raise CommandError(f"Nije moguće dohvatiti lokalne IP adrese: {result.stderr.strip()}")
+    return detect_role(cfg, hostnames, result.stdout.split())
+
+
+def service_state(name: str) -> tuple[str, str]:
+    """Return (active state, enabled state) as reported by systemctl."""
+    active = run(["systemctl", "is-active", name]).stdout.strip() or "nepoznato"
+    enabled = run(["systemctl", "is-enabled", name]).stdout.strip() or "nepoznato"
+    return active, enabled
+
+
+def status(cfg: LabConfig) -> list[StatusLine]:
+    """Read-only status of this VM: identity and services.
+
+    DNS checks are provided separately by dns_records.status().
+    """
+    lines: list[StatusLine] = []
+
+    try:
+        identity = local_identity(cfg)
+    except CommandError as exc:
+        lines.append(StatusLine(ERROR, "Identitet", str(exc)))
+        identity = None
+
+    if identity is not None:
+        level = OK if identity.confirmed else WARNING
+        lines.append(StatusLine(level, "Identitet", identity.detail))
+
+    vm = identity.vm if identity is not None and identity.confirmed else None
+    if vm is not None:
+        lines.extend(_service_lines(vm.services_active, vm.services_inactive))
+    elif identity is not None:
+        lines.append(StatusLine(INFO, "Servisi", "Provjera servisa preskočena jer uloga stroja nije potvrđena."))
+    return lines
+
+
+def _service_lines(active: tuple[str, ...], inactive: tuple[str, ...]) -> list[StatusLine]:
+    lines: list[StatusLine] = []
+    for name in active:
+        try:
+            state, enabled = service_state(name)
+        except CommandError as exc:
+            lines.append(StatusLine(ERROR, "Servisi", f"{name}: {exc}"))
+            continue
+        level = OK if state == "active" else ERROR
+        lines.append(StatusLine(level, "Servisi", f"{name}: {state} ({enabled}) – mora biti aktivan"))
+
+    for name in inactive:
+        try:
+            state, enabled = service_state(name)
+        except CommandError as exc:
+            lines.append(StatusLine(INFO, "Servisi", f"{name}: stanje nije moguće utvrditi ({exc})"))
+            continue
+        lines.append(StatusLine(
+            INFO,
+            "Servisi",
+            f"{name}: {state} ({enabled}) – instaliran, namjerno neaktivan u ovoj fazi projekta",
+        ))
+    return lines

@@ -1,0 +1,15 @@
+$TTL 60
+
+@ IN SOA ns.tvrtka.test. hostmaster.tvrtka.test. (
+ 2026010501
+ 7200
+ 900
+ 604800
+ 120
+)
+
+@ IN NS ns.tvrtka.test.
+@ IN MX 10 mail.tvrtka.test.
+
+ns IN A 192.168.50.20
+mail IN A 192.168.50.10

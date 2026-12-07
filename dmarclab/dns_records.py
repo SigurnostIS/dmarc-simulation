@@ -16,10 +16,11 @@ from __future__ import annotations
 import ipaddress
 import re
 from dataclasses import dataclass
+from datetime import date
 from enum import Enum
 
 from . import system
-from .config import LabConfig
+from .config import DmarcLabError, LabConfig
 from .system import ERROR, INFO, OK, StatusLine
 
 RECORD_TYPES = ("A", "AAAA", "MX", "TXT", "PTR", "NS", "SOA", "CNAME")
@@ -109,6 +110,49 @@ def build_spf_record(cfg: LabConfig) -> str:
     lab network. '-all' makes every other sender fail SPF.
     """
     return f"v=spf1 ip4:{cfg.vms['sender'].ip} -all"
+
+
+# --------------------------------------------------------------------------
+# Zone file editing
+# --------------------------------------------------------------------------
+
+# The SOA serial: first number after "IN SOA <mname> <rname>", with an optional
+# "(". Lines starting with a ";" comment are never matched.
+_SOA_SERIAL_RE = re.compile(
+    r"^([^;\n]*\bIN\s+SOA\s+\S+\s+\S+\s*\(?\s*)(\d+)",
+    re.IGNORECASE | re.MULTILINE,
+)
+_MAX_SERIAL = 2**32 - 1
+
+
+class ZoneEditError(DmarcLabError):
+    """A zone file cannot be edited safely."""
+
+
+def find_soa_serial(zone_text: str) -> int:
+    """Return the SOA serial; refuse anything but exactly one SOA record."""
+    matches = _SOA_SERIAL_RE.findall(zone_text)
+    if len(matches) != 1:
+        raise ZoneEditError(f"Zona mora imati točno jedan SOA zapis (pronađeno: {len(matches)}).")
+    return int(matches[0][1])
+
+
+def next_serial(current: int, today: date) -> int:
+    """Next serial in YYYYMMDDnn style; always strictly greater than the current one.
+
+    If the current serial is already today's (or later, e.g. after clock skew
+    between VMs), it is simply incremented.
+    """
+    candidate = max(current + 1, int(today.strftime("%Y%m%d")) * 100 + 1)
+    if candidate > _MAX_SERIAL:
+        raise ZoneEditError(f"Novi serijski broj {candidate} premašuje 32-bitnu granicu.")
+    return candidate
+
+
+def set_soa_serial(zone_text: str, serial: int) -> str:
+    """Replace only the SOA serial digits; everything else stays byte-for-byte identical."""
+    find_soa_serial(zone_text)  # exactly one SOA, or ZoneEditError
+    return _SOA_SERIAL_RE.sub(lambda m: f"{m.group(1)}{serial}", zone_text, count=1)
 
 
 # --------------------------------------------------------------------------

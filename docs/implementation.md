@@ -136,3 +136,95 @@ python -m venv .venv
 .venv\Scripts\python -m pytest
 .venv\Scripts\python -m pytest tests/test_config.py::test_check_lab_address
 ```
+
+## Faza 2 – SPF zapis za tvrtka.test
+
+Cilj faze je objaviti SPF zapis
+
+```
+v=spf1 ip4:192.168.50.10 -all
+```
+
+u zoni `tvrtka.test` na Receiveru. Zapis kaže da poštu za `tvrtka.test` smije
+slati samo DMARC-Sender (`192.168.50.10`); svi ostali pošiljatelji ne prolaze
+SPF (`-all`).
+
+Aplikacija samo sastavlja i objavljuje DNS zapis. SPF ne provjerava sama:
+provjeru dolazne pošte provodit će OpenDMARC u fazi 4.
+
+### Kako se zona mijenja
+
+- Mijenja se isključivo datoteka iz `[zones]` u `lab.toml`
+  (`/etc/bind/db.tvrtka.test`).
+- Zapis se upisuje u označeni blok na kraju datoteke:
+  ```
+  ; BEGIN dmarclab spf (managed by dmarclab, do not edit by hand)
+  @ IN TXT "v=spf1 ip4:192.168.50.10 -all"
+  ; END dmarclab spf
+  ```
+- Zapisi Člana 1 ostaju nepromijenjeni. Osim bloka mijenja se samo serijski
+  broj u SOA zapisu (oblik `GGGGMMDDnn`, uvijek veći od trenutnog).
+- Ponovno pokretanje s istim zapisom ne mijenja ništa (nema novog serijskog
+  broja ni ponovnog učitavanja).
+- Izmjena se odbija ako zona koristi `$ORIGIN` ili `$INCLUDE`, ako `v=spf1`
+  zapis već postoji izvan bloka, ako su oznake bloka oštećene ili ako postoji
+  datoteka `db.tvrtka.test.jnl` (dinamička ažuriranja).
+
+### Preduvjeti na Receiveru
+
+Prije prve primjene napraviti snapshot Receivera i provjeriti:
+
+```
+sudo rndc status
+named-checkzone tvrtka.test /etc/bind/db.tvrtka.test
+```
+
+`rndc status` mora prikazati stanje poslužitelja bez greške, a
+`named-checkzone` mora završiti s `OK`.
+
+### Probni prikaz (dry-run)
+
+Na Receiveru, iz direktorija dijeljene mape:
+
+```
+python3 -B -m dmarclab spf publish
+```
+
+Naredba provjerava da se izvodi na Receiveru, prikazuje putanju zone, SPF
+zapis i razliku (diff), provjerava novu zonu s `named-checkzone` u privremenoj
+datoteci i završava porukom „Probni prikaz (dry-run): ništa nije promijenjeno“.
+
+### Primjena
+
+```
+sudo python3 -B -m dmarclab spf publish --apply
+```
+
+Redoslijed koraka:
+
+1. provjera identiteta (ime računala i IP adresa moraju odgovarati Receiveru);
+2. provjera nove zone u privremenoj datoteci;
+3. potvrda `[y/N]` (prihvaća se `y`, `yes`, `d` ili `da`);
+4. sigurnosna kopija u
+   `/home/vboxuser/DMARC_projekt/backups/<UTC vrijeme>/db.tvrtka.test`;
+5. upis nove zone u postojeću datoteku (vlasnik i dozvole ostaju isti);
+6. `named-checkzone` nad stvarnom datotekom;
+7. `rndc reload tvrtka.test`;
+8. provjera da DNS poslužitelj vraća novi serijski broj i SPF zapis.
+
+Opcija `-B` sprječava da Python kao root stvara `__pycache__` direktorije u
+dijeljenoj mapi.
+
+### Ako izmjena ne uspije
+
+Ako bilo koji od koraka 5–8 ne uspije, aplikacija automatski vraća izvornu
+zonu iz sigurnosne kopije, ponovno učitava zonu i ispisuje poruku
+„Izmjena nije uspjela, izvorna zona vraćena je iz …“ s razlogom.
+
+Ako ne uspije ni vraćanje (poruka „VRAĆANJE NIJE USPJELO“), zonu treba vratiti
+ručno iz navedene sigurnosne kopije:
+
+```
+sudo cp <sigurnosna kopija> /etc/bind/db.tvrtka.test
+sudo rndc reload tvrtka.test
+```

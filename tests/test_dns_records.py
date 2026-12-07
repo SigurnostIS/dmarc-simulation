@@ -1,4 +1,8 @@
-from dmarclab.dns_records import LookupStatus, parse_dig_output
+import tomllib
+from pathlib import Path
+
+from dmarclab.config import DEFAULT_CONFIG_PATH, load_config, parse_config
+from dmarclab.dns_records import LookupStatus, build_spf_record, parse_dig_output
 
 HEADER = ";; ->>HEADER<<- opcode: QUERY, status: {rcode}, id: 4242\n;; flags: qr aa rd ra;\n"
 
@@ -25,3 +29,11 @@ def test_failures_are_errors_not_missing_records():
     servfail = parse_dig_output("tvrtka.test", "TXT", 0, HEADER.format(rcode="SERVFAIL"), "")
     garbage = parse_dig_output("tvrtka.test", "TXT", 0, "", "")
     assert {timeout.status, servfail.status, garbage.status} == {LookupStatus.ERROR}
+
+
+def test_spf_record_authorises_only_the_configured_sender():
+    assert build_spf_record(load_config(DEFAULT_CONFIG_PATH)) == "v=spf1 ip4:192.168.50.10 -all"
+
+    data = tomllib.loads(DEFAULT_CONFIG_PATH.read_text(encoding="utf-8"))
+    data["vms"]["sender"]["ip"] = "192.168.50.11"
+    assert build_spf_record(parse_config(data, base_dir=Path("."))) == "v=spf1 ip4:192.168.50.11 -all"

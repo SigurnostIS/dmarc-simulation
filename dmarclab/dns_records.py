@@ -1,6 +1,7 @@
-"""DNS inspection through `dig` against the lab DNS server.
+"""DNS inspection through `dig` against the lab DNS server, and DNS record builders.
 
-Phase 1: lookups only. Record builders and BIND zone edits are added in Phase 2.
+Record builders only produce record text. They do not evaluate SPF, DKIM or
+DMARC; that is left to the mail servers.
 
 A lookup has three distinct outcomes:
   FOUND      - the server answered NOERROR with at least one record of the type
@@ -95,6 +96,19 @@ def _rdata(rtype: str, rdata: str) -> str:
 
 def reverse_name(ip: str) -> str:
     return ipaddress.ip_address(ip).reverse_pointer
+
+
+# --------------------------------------------------------------------------
+# Record builders
+# --------------------------------------------------------------------------
+
+def build_spf_record(cfg: LabConfig) -> str:
+    """SPF TXT value authorising only the Sender VM to send mail for its domain.
+
+    The Sender IP comes from lab.toml, where it is already restricted to the
+    lab network. '-all' makes every other sender fail SPF.
+    """
+    return f"v=spf1 ip4:{cfg.vms['sender'].ip} -all"
 
 
 # --------------------------------------------------------------------------

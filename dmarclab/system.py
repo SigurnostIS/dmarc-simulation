@@ -1,7 +1,7 @@
-"""Running local commands and read-only system status checks.
+"""Running local commands, read-only system status checks and safety gates.
 
-Phase 1 is strictly read-only: nothing here changes the VM. Backup, diff,
-confirmation and restore helpers are added in Phase 2.
+Status checks never change the VM. Any command that does change a VM must
+first pass require_role().
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ import socket
 import subprocess
 from dataclasses import dataclass
 
-from .config import DmarcLabError, Identity, LabConfig, detect_role
+from .config import DmarcLabError, Identity, LabConfig, LabRestrictionError, VmConfig, detect_role
 
 log = logging.getLogger(__name__)
 
@@ -69,6 +69,18 @@ def local_identity(cfg: LabConfig) -> Identity:
     if result.returncode != 0:
         raise CommandError(f"Nije moguće dohvatiti lokalne IP adrese: {result.stderr.strip()}")
     return detect_role(cfg, hostnames, result.stdout.split())
+
+
+def require_role(cfg: LabConfig, role: str) -> VmConfig:
+    """Refuse to continue unless BOTH hostname and IP confirm that this VM has `role`."""
+    identity = local_identity(cfg)
+    if identity.confirmed and identity.vm is not None and identity.vm.role == role:
+        return identity.vm
+    expected = cfg.vms[role]
+    raise LabRestrictionError(
+        f"Ova naredba mijenja konfiguraciju i smije se pokrenuti samo na stroju '{role}' "
+        f"({expected.hostname}, {expected.ip}). {identity.detail}"
+    )
 
 
 def service_state(name: str) -> tuple[str, str]:

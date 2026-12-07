@@ -21,6 +21,8 @@ INFO = "INFO"
 WARNING = "UPOZORENJE"
 ERROR = "GREŠKA"
 
+MAIL_PORTS = (25, 143, 993)
+
 
 class CommandError(DmarcLabError):
     """A command could not be started or did not finish in time."""
@@ -76,8 +78,16 @@ def service_state(name: str) -> tuple[str, str]:
     return active, enabled
 
 
+def port_open(ip: str, port: int, timeout: float = 3) -> bool:
+    try:
+        with socket.create_connection((ip, port), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
 def status(cfg: LabConfig) -> list[StatusLine]:
-    """Read-only status of this VM: identity and services.
+    """Read-only status of this VM: identity, services, milters and mail ports.
 
     DNS checks are provided separately by dns_records.status().
     """
@@ -96,8 +106,19 @@ def status(cfg: LabConfig) -> list[StatusLine]:
     vm = identity.vm if identity is not None and identity.confirmed else None
     if vm is not None:
         lines.extend(_service_lines(vm.services_active, vm.services_inactive))
+        if vm.is_mail_server:
+            lines.extend(_milter_lines())
     elif identity is not None:
         lines.append(StatusLine(INFO, "Servisi", "Provjera servisa preskočena jer uloga stroja nije potvrđena."))
+
+    for server in cfg.mail_servers():
+        for port in MAIL_PORTS:
+            reachable = port_open(str(server.ip), port)
+            lines.append(StatusLine(
+                OK if reachable else ERROR,
+                "Mreža",
+                f"{server.hostname} ({server.ip}) port {port}: {'dostupan' if reachable else 'nedostupan'}",
+            ))
     return lines
 
 
@@ -123,4 +144,21 @@ def _service_lines(active: tuple[str, ...], inactive: tuple[str, ...]) -> list[S
             "Servisi",
             f"{name}: {state} ({enabled}) – instaliran, namjerno neaktivan u ovoj fazi projekta",
         ))
+    return lines
+
+
+def _milter_lines() -> list[StatusLine]:
+    params = ("smtpd_milters", "non_smtpd_milters")
+    try:
+        result = run(["postconf", "-h", *params])
+    except CommandError as exc:
+        return [StatusLine(ERROR, "Postfix", str(exc))]
+    if result.returncode != 0:
+        return [StatusLine(ERROR, "Postfix", f"postconf nije uspio: {result.stderr.strip()}")]
+
+    values = result.stdout.splitlines()
+    lines = []
+    for param, value in zip(params, values + [""] * len(params)):
+        shown = value.strip() or "(nije postavljeno)"
+        lines.append(StatusLine(INFO, "Postfix", f"{param} = {shown}"))
     return lines

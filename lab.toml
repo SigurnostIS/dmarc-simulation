@@ -13,6 +13,16 @@ dkim_selector = "mail"
 # Relativna putanja računa se od direktorija u kojem se nalazi lab.toml.
 results_dir = "results"
 
+# Sigurnosne kopije konfiguracija prije svake izmjene. Apsolutna putanja na
+# virtualnom stroju: naredbe za izmjene pokreću se sa sudo, a tada bi ~
+# označavao /root.
+backup_dir = "/home/vboxuser/DMARC_projekt/backups"
+
+# BIND datoteke zona u kojima dmarclab smije mijenjati isključivo vlastite,
+# označene blokove (Receiver). Datoteke moraju biti izravno u /etc/bind.
+[zones]
+"tvrtka.test" = "/etc/bind/db.tvrtka.test"
+
 [vms.sender]
 hostname = "mail.tvrtka.test"
 ip = "192.168.50.10"

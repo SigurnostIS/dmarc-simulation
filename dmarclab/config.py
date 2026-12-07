@@ -12,13 +12,15 @@ import socket
 import tomllib
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 # Fixed lab restrictions. Deliberately NOT read from lab.toml, so that editing
 # the config file cannot widen them.
 LAB_NETWORK = ipaddress.ip_network("192.168.50.0/24")
 LAB_DOMAINS = frozenset({"tvrtka.test", "primatelj.test"})
+# Zone files dmarclab may edit must live directly in this directory.
+BIND_DIR = PurePosixPath("/etc/bind")
 
 REQUIRED_ROLES = ("sender", "receiver", "tester")
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parent.parent / "lab.toml"
@@ -64,6 +66,9 @@ class LabConfig:
     dns_server: ipaddress.IPv4Address
     dkim_selector: str
     results_dir: Path
+    # Paths on the Ubuntu VMs, so they are POSIX paths even when loaded on Windows.
+    backup_dir: PurePosixPath
+    zones: dict[str, PurePosixPath]
     vms: dict[str, VmConfig]
 
     def mail_servers(self) -> list[VmConfig]:
@@ -131,6 +136,9 @@ def parse_config(data: dict[str, Any], base_dir: Path) -> LabConfig:
     if not results_path.is_absolute():
         results_path = base_dir / results_path
 
+    backup_dir = _absolute_vm_path(data.get("backup_dir"), "backup_dir")
+    zones = _parse_zones(data.get("zones", {}))
+
     raw_vms = data.get("vms")
     if not isinstance(raw_vms, dict):
         raise ConfigError("Nedostaje sekcija [vms] u lab.toml.")
@@ -152,8 +160,35 @@ def parse_config(data: dict[str, Any], base_dir: Path) -> LabConfig:
         dns_server=dns_server,
         dkim_selector=selector,
         results_dir=results_path,
+        backup_dir=backup_dir,
+        zones=zones,
         vms=vms,
     )
+
+
+def _parse_zones(raw: Any) -> dict[str, PurePosixPath]:
+    if not isinstance(raw, dict):
+        raise ConfigError("[zones] mora biti tablica oblika \"domena\" = \"putanja\".")
+    zones = {}
+    for domain, value in raw.items():
+        where = f"[zones] \"{domain}\""
+        if domain not in LAB_DOMAINS:
+            raise ConfigError(f"{where}: domena mora biti jedna od: {', '.join(sorted(LAB_DOMAINS))}")
+        path = _absolute_vm_path(value, where)
+        if path.parent != BIND_DIR:
+            raise ConfigError(f"{where}: datoteka zone mora biti izravno u {BIND_DIR}.")
+        zones[domain] = path
+    return zones
+
+
+def _absolute_vm_path(value: Any, where: str) -> PurePosixPath:
+    """An absolute path on a lab VM, without '..' components."""
+    if not isinstance(value, str) or not value:
+        raise ConfigError(f"{where} mora biti neprazna putanja.")
+    path = PurePosixPath(value)
+    if not path.is_absolute() or ".." in path.parts or path == PurePosixPath("/"):
+        raise ConfigError(f"{where}: '{value}' mora biti apsolutna putanja bez '..'.")
+    return path
 
 
 def _parse_vm(role: str, raw: Any) -> VmConfig:

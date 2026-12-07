@@ -9,6 +9,7 @@ from dmarclab.config import (
     ConfigError,
     LabRestrictionError,
     check_lab_address,
+    detect_role,
     load_config,
     parse_config,
     resolve_lab_server,
@@ -68,3 +69,12 @@ def test_resolve_lab_server_checks_resolved_ip(cfg):
     with pytest.raises(LabRestrictionError, match="konfigurirani poslužitelj"):
         resolve_lab_server(cfg, "smtp.gmail.com", fake_resolver("192.168.50.20"))
 
+
+def test_detect_role(cfg):
+    identity = detect_role(cfg, ["mail"], ["192.168.50.20", "10.0.2.15"])
+    assert identity.confirmed and identity.vm.role == "receiver"
+
+    wrong_name = detect_role(cfg, ["tester"], ["192.168.50.20"])
+    assert wrong_name.vm.role == "receiver" and not wrong_name.confirmed
+
+    assert detect_role(cfg, ["mail.primatelj.test"], ["192.168.1.5"]).vm is None

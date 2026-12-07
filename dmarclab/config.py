@@ -1,4 +1,4 @@
-"""Loading lab.toml and the fixed lab restrictions.
+"""Loading lab.toml, VM identity checks and the fixed lab restrictions.
 
 All restrictions on where mail may be sent or fetched live in this module, so
 there is exactly one place to review them. They have no bypass option.
@@ -10,7 +10,7 @@ import ipaddress
 import re
 import socket
 import tomllib
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -272,3 +272,51 @@ def resolve_lab_server(
                 f"'{name}' je razriješen u {ip}, a u lab.toml je za {vm.hostname} navedeno {vm.ip}."
             )
     return vm, str(vm.ip)
+
+
+# --------------------------------------------------------------------------
+# VM identity
+# --------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Identity:
+    vm: VmConfig | None
+    ip_match: bool
+    hostname_match: bool
+    detail: str
+
+    @property
+    def confirmed(self) -> bool:
+        return self.vm is not None and self.ip_match and self.hostname_match
+
+
+def detect_role(cfg: LabConfig, hostnames: Iterable[str], local_ips: Iterable[str]) -> Identity:
+    """Match the local hostname(s) and IP addresses against the configured roles."""
+    names = {name.strip().lower().rstrip(".") for name in hostnames if name.strip()}
+    ips: set[ipaddress.IPv4Address | ipaddress.IPv6Address] = set()
+    for value in local_ips:
+        try:
+            ips.add(ipaddress.ip_address(value))
+        except ValueError:
+            continue
+
+    candidates = [vm for vm in cfg.vms.values() if vm.ip in ips]
+    if not candidates:
+        shown = ", ".join(sorted(str(ip) for ip in ips)) or "nijedna"
+        return Identity(None, False, False, f"Nijedna lokalna IP adresa ({shown}) ne odgovara ulozi iz lab.toml.")
+    if len(candidates) > 1:
+        roles = ", ".join(vm.role for vm in candidates)
+        return Identity(None, True, False, f"Lokalne adrese odgovaraju više uloga ({roles}).")
+
+    vm = candidates[0]
+    short_name = vm.hostname.split(".")[0]
+    hostname_match = vm.hostname in names or short_name in names
+    if hostname_match:
+        detail = f"Uloga '{vm.role}': ime {vm.hostname} i adresa {vm.ip} odgovaraju."
+    else:
+        shown = ", ".join(sorted(names)) or "nepoznato"
+        detail = (
+            f"Adresa {vm.ip} odgovara ulozi '{vm.role}', ali ime računala ({shown}) "
+            f"ne odgovara očekivanom {vm.hostname}."
+        )
+    return Identity(vm, True, hostname_match, detail)

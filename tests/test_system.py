@@ -1,7 +1,9 @@
+from datetime import datetime, timezone
+
 import pytest
 
 from dmarclab import system
-from dmarclab.config import DEFAULT_CONFIG_PATH, LabRestrictionError, detect_role, load_config
+from dmarclab.config import DEFAULT_CONFIG_PATH, DmarcLabError, LabRestrictionError, detect_role, load_config
 
 
 @pytest.fixture
@@ -31,3 +33,32 @@ def test_require_role_refuses_anything_else(monkeypatch, cfg, hostname, ip):
     pretend_to_be(monkeypatch, hostname, ip)
     with pytest.raises(LabRestrictionError, match="samo na stroju 'receiver'"):
         system.require_role(cfg, "receiver")
+
+
+def test_backup_copies_into_timestamped_folder_and_never_overwrites(tmp_path):
+    source = tmp_path / "db.tvrtka.test"
+    source.write_text("zone content\n", encoding="utf-8")
+    now = datetime(2026, 12, 7, 15, 30, 0, tzinfo=timezone.utc)
+
+    backup = system.backup_file(source, tmp_path / "backups", now=now)
+    assert backup == tmp_path / "backups" / "20261207T153000Z" / "db.tvrtka.test"
+    assert backup.read_bytes() == source.read_bytes()
+
+    with pytest.raises(DmarcLabError, match="već postoji"):
+        system.backup_file(source, tmp_path / "backups", now=now)
+
+
+def test_unified_diff_shows_only_the_change():
+    diff = system.unified_diff("a\nb\n", "a\nc\n", "/etc/bind/db.tvrtka.test")
+    assert "-b\n" in diff and "+c\n" in diff and "\n a\n" in diff
+    assert system.unified_diff("same\n", "same\n", "x") == ""
+
+
+@pytest.mark.parametrize("answer, expected", [("y", True), ("DA", True), ("", False), ("n", False), ("yes please", False)])
+def test_confirm_requires_an_explicit_yes(answer, expected):
+    assert system.confirm("Primijeniti?", ask=lambda prompt: answer, is_interactive=lambda: True) is expected
+
+
+def test_confirm_refuses_without_a_terminal():
+    with pytest.raises(DmarcLabError, match="nije terminal"):
+        system.confirm("Primijeniti?", ask=lambda prompt: "y", is_interactive=lambda: False)

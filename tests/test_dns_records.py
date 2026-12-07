@@ -12,7 +12,9 @@ from dmarclab.dns_records import (
     find_soa_serial,
     next_serial,
     parse_dig_output,
+    set_managed_block,
     set_soa_serial,
+    txt_record,
 )
 
 # Synthetic zone with the same structure as the lab's tvrtka.test zone (not a copy of it).
@@ -78,3 +80,47 @@ def test_zone_without_exactly_one_soa_is_refused():
     for broken in (commented, duplicated):
         with pytest.raises(ZoneEditError, match="točno jedan SOA"):
             find_soa_serial(broken)
+
+
+SPF_LINE = '@ IN TXT "v=spf1 ip4:192.168.50.10 -all"'
+SPF_BLOCK = (
+    "\n"
+    "; BEGIN dmarclab spf (managed by dmarclab, do not edit by hand)\n"
+    f"{SPF_LINE}\n"
+    "; END dmarclab spf\n"
+)
+
+
+def test_txt_record_quotes_escapes_and_splits():
+    assert txt_record("@", "v=spf1 ip4:192.168.50.10 -all") == SPF_LINE
+    assert txt_record("x", 'a"b\\c') == 'x IN TXT "a\\"b\\\\c"'
+    long_line = txt_record("mail._domainkey", "p=" + "A" * 300)
+    assert long_line == 'mail._domainkey IN TXT "p=' + "A" * 253 + '" "' + "A" * 47 + '"'
+
+
+def test_managed_block_is_appended_replaced_and_idempotent():
+    inserted = set_managed_block(ZONE, "spf", [SPF_LINE], exclusive_token="v=spf1")
+    assert inserted == ZONE + SPF_BLOCK                      # appended, rest untouched
+    assert set_managed_block(inserted, "spf", [SPF_LINE], "v=spf1") == inserted   # no change
+
+    replaced = set_managed_block(inserted, "spf", ['@ IN TXT "v=spf1 -all"'], "v=spf1")
+    assert replaced == ZONE + SPF_BLOCK.replace(SPF_LINE, '@ IN TXT "v=spf1 -all"')
+
+    other = set_managed_block(inserted, "dmarc", ['_dmarc IN TXT "v=DMARC1; p=none"'])
+    assert other.startswith(inserted)                        # the spf block is left alone
+
+
+@pytest.mark.parametrize(
+    "zone, records, message",
+    [
+        ("$ORIGIN tvrtka.test.\n" + ZONE, [SPF_LINE], r"\$ORIGIN"),
+        (ZONE + "$INCLUDE /etc/bind/extra\n", [SPF_LINE], r"\$INCLUDE"),
+        (ZONE + '@ IN TXT "v=spf1 -all"\n', [SPF_LINE], "već postoji izvan bloka"),
+        (ZONE + "; BEGIN dmarclab spf\n", [SPF_LINE], "Oznake bloka"),
+        (ZONE + SPF_BLOCK + SPF_BLOCK, [SPF_LINE], "Oznake bloka"),
+        (ZONE, ['  IN TXT "v=spf1 -all"'], "eksplicitnim imenom"),
+    ],
+)
+def test_unsafe_zone_edits_are_refused(zone, records, message):
+    with pytest.raises(ZoneEditError, match=message):
+        set_managed_block(zone, "spf", records, exclusive_token="v=spf1")

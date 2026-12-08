@@ -313,3 +313,65 @@ Receiver dodatno dobiva `AuthservID mail.primatelj.test`, pa naredba
   provjerava samo vlasnika i dozvole.
 - U zajedničku mapu ide samo javni zapis (`dkim export`). Naredba
   `dkim publish` odbija datoteku u kojoj prepozna privatni ključ.
+
+### Redoslijed naredbi
+
+Sve naredbe pokreću se iz zajedničke mape (`cd /mnt/dmarc`). Naredbe bez
+`--apply` samo prikazuju izmjenu. `dkim keygen`, `dkim export` i
+`dkim configure` uvijek trebaju `sudo` jer čitaju `/etc/dkimkeys` ili
+upravljaju servisom.
+
+1. **Sender** – ključ:
+   ```
+   sudo python3 -B -m dmarclab dkim keygen
+   sudo python3 -B -m dmarclab dkim keygen --apply
+   ```
+2. **Sender** – javni zapis u zajedničku mapu
+   (`results/dkim-mail.tvrtka.test.txt`):
+   ```
+   sudo python3 -B -m dmarclab dkim export
+   ```
+3. **Receiver** – objava u DNS-u (isti tijek kao SPF u fazi 2: diff,
+   `named-checkzone`, potvrda, sigurnosna kopija, `rndc reload`, provjera,
+   vraćanje pri grešci):
+   ```
+   python3 -B -m dmarclab dkim publish --file results/dkim-mail.tvrtka.test.txt
+   sudo python3 -B -m dmarclab dkim publish --file results/dkim-mail.tvrtka.test.txt --apply
+   ```
+4. **Receiver** – OpenDKIM pa Postfix:
+   ```
+   sudo python3 -B -m dmarclab dkim configure
+   sudo python3 -B -m dmarclab dkim configure --apply
+   python3 -B -m dmarclab postfix milter
+   sudo python3 -B -m dmarclab postfix milter --apply
+   ```
+5. **Sender** – OpenDKIM pa Postfix (iste naredbe kao u koraku 4).
+   `dkim configure` na Senderu odbija rad dok isti javni ključ nije
+   objavljen u DNS-u, pa se ništa ne potpisuje prije nego što se može provjeriti.
+
+`postfix milter --apply` odbija rad ako OpenDKIM ne sluša na
+`127.0.0.1:8891`, jer bi uz `tempfail` Postfix zadržavao svu poštu.
+
+### Primjena i vraćanje
+
+- `dkim configure --apply`: sigurnosna kopija `opendkim.conf` →
+  upis → `opendkim -n` → `systemctl enable` i `restart opendkim` → čekanje da
+  OpenDKIM sluša na `127.0.0.1:8891`. Pri grešci se vraća izvorna datoteka i
+  prethodno stanje servisa (u laboratoriju: zaustavljen i onemogućen).
+- `postfix milter --apply`: sigurnosna kopija `main.cf` → upis →
+  `postfix check` → `postfix reload` → provjera vrijednosti s `postconf`. Pri
+  grešci se vraća izvorni `main.cf` i ponovno se učitava Postfix.
+- Sigurnosne kopije: `/home/vboxuser/DMARC_projekt/backups/<UTC vrijeme>/`.
+- Ako ne uspije ni vraćanje („VRAĆANJE NIJE USPJELO“), datoteku treba ručno
+  vratiti iz navedene kopije:
+  ```
+  sudo cp <sigurnosna kopija> /etc/opendkim.conf && sudo systemctl restart opendkim
+  sudo cp <sigurnosna kopija> /etc/postfix/main.cf && sudo postfix reload
+  ```
+
+### Stanje
+
+`status` na Senderu i Receiveru prikazuje redak „OpenDKIM“ (sluša li milter
+na `127.0.0.1:8891`). Dok je `opendkim` u `lab.toml` naveden kao neaktivan,
+redak je INFO; nakon provjere u laboratoriju `opendkim` se premješta u
+`services_active` i redak postaje OK ili GREŠKA.

@@ -255,3 +255,61 @@ očekivani scenarij lažiranja. SPF se stvarno primjenjuje na dolaznu poštu tek
 kada OpenDMARC postane aktivan (faza 4).
 
 Jedinični testovi (Windows): `python -m pytest` – 56 prolaza.
+
+## Faza 3 – DKIM (Sender potpisuje, Receiver provjerava)
+
+DKIM potpis stvara i provjerava **OpenDKIM**; aplikacija ne potpisuje i ne
+provjerava poruke. Ona stvara ključ alatom `opendkim-genkey`, prenosi **samo
+javni** ključ u DNS, podešava `opendkim.conf` i povezuje Postfix s OpenDKIM-om.
+
+| | Sender (`mail.tvrtka.test`) | Receiver (`mail.primatelj.test`) |
+|---|---|---|
+| Uloga OpenDKIM-a | `Mode s` – samo potpisuje | `Mode v` – samo provjerava |
+| Ključ | `/etc/dkimkeys/mail.private` (2048-bitni RSA, `opendkim:opendkim`, 600) | nema ključa |
+| Socket | `inet:8891@127.0.0.1` | `inet:8891@127.0.0.1` |
+| Postfix | `smtpd_milters` i `non_smtpd_milters`, `mynetworks` + `192.168.50.10/32` | `smtpd_milters` |
+
+Javni ključ objavljuje se kao `mail._domainkey.tvrtka.test`
+(`v=DKIM1; h=sha256; k=rsa; p=…`, podijeljen u dva niza po najviše 255 znakova).
+
+### Odluke (odobrene prije implementacije)
+
+- **A – samo Sender šalje legitimnu poštu.** OpenDKIM potpisuje samo poštu
+  predanu na samom Senderu (`InternalHosts 127.0.0.1,192.168.50.10`), a
+  Postfix na Senderu prosljeđuje samo za sebe (`mynetworks` dobiva
+  `192.168.50.10/32`). Tester ostaje nepouzdan klijent.
+- **B – `milter_default_action` ostaje `tempfail`.** Ako OpenDKIM ne radi,
+  pošta čeka u redu i ponovno se pokušava; ne prolazi bez provjere.
+- **C – `TrustAnchorFile` je zakomentiran na obje VM-ice.** OpenDKIM je
+  preveden s ugrađenim DNS razrješivačem (`USE_UNBOUND`) koji s tim
+  sidrom provjerava DNSSEC lanac od korijenskih poslužitelja. Izolirani
+  laboratorij nema DNSSEC ni pristup korijenu, pa bi odgovori mogli biti
+  odbačeni. Zato je dodan i `Nameservers 192.168.50.20`.
+- **D – socket `inet:8891@127.0.0.1`.** Postfixovi procesi `smtpd` i `cleanup`
+  rade u chrootu `/var/spool/postfix` i ne vide zadani socket
+  `/run/opendkim/opendkim.sock`. TCP veza na loopback ne treba dodatne
+  direktorije ni grupe i dostupna je samo s istog stroja.
+
+Receiver dodatno dobiva `AuthservID mail.primatelj.test`, pa naredba
+`mail fetch` njegove rezultate prikazuje kao `[pouzdano]`.
+
+### Kako se konfiguracija mijenja
+
+- `opendkim.conf`: opcije koje već postoje (`Socket`) mijenjaju se na
+  mjestu, `TrustAnchorFile` se zakomentira uz napomenu, a nove opcije
+  dodaju se u blok `# BEGIN dmarclab dkim` / `# END dmarclab dkim`. Opcija
+  koja je postavljena više puta odbija se.
+- `main.cf` se ne uređuje kao tekst: nova datoteka nastaje naredbom
+  `postconf -e` nad privremenom kopijom, prikazuje se kao diff i tek se tada
+  zapisuje. Postojeći tuđi milteri nikad se ne zamjenjuju.
+- Postojeći ključ nikad se ne prepisuje (rotacija ključa nije podržana).
+- Ponovno pokretanje bilo koje naredbe bez promjena javlja „Nema promjene“.
+
+### Privatni ključ
+
+- Nastaje izravno u `/etc/dkimkeys` na Senderu (privremena podmapa, provjera,
+  vlasnik `opendkim`, dozvole 600, premještanje bez prepisivanja).
+- Aplikacija ga nikad ne čita, ne ispisuje, ne kopira i ne zapisuje u log;
+  provjerava samo vlasnika i dozvole.
+- U zajedničku mapu ide samo javni zapis (`dkim export`). Naredba
+  `dkim publish` odbija datoteku u kojoj prepozna privatni ključ.

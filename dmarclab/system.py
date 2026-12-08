@@ -77,15 +77,20 @@ def local_identity(cfg: LabConfig) -> Identity:
     return detect_role(cfg, hostnames, result.stdout.split())
 
 
-def require_role(cfg: LabConfig, role: str) -> VmConfig:
-    """Refuse to continue unless BOTH hostname and IP confirm that this VM has `role`."""
+def require_role(cfg: LabConfig, *roles: str) -> VmConfig:
+    """Refuse to continue unless BOTH hostname and IP confirm that this VM has one of `roles`.
+
+    Returns the confirmed VM, so a command allowed on several roles knows where it runs.
+    """
+    if not roles:
+        raise ValueError("require_role needs at least one role")
     identity = local_identity(cfg)
-    if identity.confirmed and identity.vm is not None and identity.vm.role == role:
+    if identity.confirmed and identity.vm is not None and identity.vm.role in roles:
         return identity.vm
-    expected = cfg.vms[role]
+    allowed = ", ".join(f"'{role}' ({cfg.vms[role].hostname}, {cfg.vms[role].ip})" for role in roles)
+    where = "na stroju" if len(roles) == 1 else "na jednom od strojeva"
     raise LabRestrictionError(
-        f"Ova naredba mijenja konfiguraciju i smije se pokrenuti samo na stroju '{role}' "
-        f"({expected.hostname}, {expected.ip}). {identity.detail}"
+        f"Ova naredba mijenja konfiguraciju i smije se pokrenuti samo {where} {allowed}. {identity.detail}"
     )
 
 

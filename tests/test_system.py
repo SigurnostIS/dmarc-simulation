@@ -62,3 +62,11 @@ def test_confirm_requires_an_explicit_yes(answer, expected):
 def test_confirm_refuses_without_a_terminal():
     with pytest.raises(DmarcLabError, match="nije terminal"):
         system.confirm("Primijeniti?", ask=lambda prompt: "y", is_interactive=lambda: False)
+
+
+def test_require_role_accepts_any_of_several_roles(monkeypatch, cfg):
+    pretend_to_be(monkeypatch, "mail.tvrtka.test", "192.168.50.10")
+    assert system.require_role(cfg, "sender", "receiver").role == "sender"
+    pretend_to_be(monkeypatch, "tester.primatelj.test", "192.168.50.30")
+    with pytest.raises(LabRestrictionError, match="na jednom od strojeva 'sender'.*'receiver'"):
+        system.require_role(cfg, "sender", "receiver")

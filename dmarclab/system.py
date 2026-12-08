@@ -1,17 +1,23 @@
-"""Running local commands and read-only system status checks.
+"""Running local commands, read-only system status checks and safety gates.
 
-Phase 1 is strictly read-only: nothing here changes the VM. Backup, diff,
-confirmation and restore helpers are added in Phase 2.
+Status checks never change the VM. Any command that does change a VM must
+first pass require_role().
 """
 
 from __future__ import annotations
 
+import difflib
 import logging
+import shutil
 import socket
 import subprocess
+import sys
+from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
 
-from .config import DmarcLabError, Identity, LabConfig, detect_role
+from .config import DmarcLabError, Identity, LabConfig, LabRestrictionError, VmConfig, detect_role
 
 log = logging.getLogger(__name__)
 
@@ -69,6 +75,63 @@ def local_identity(cfg: LabConfig) -> Identity:
     if result.returncode != 0:
         raise CommandError(f"Nije moguće dohvatiti lokalne IP adrese: {result.stderr.strip()}")
     return detect_role(cfg, hostnames, result.stdout.split())
+
+
+def require_role(cfg: LabConfig, role: str) -> VmConfig:
+    """Refuse to continue unless BOTH hostname and IP confirm that this VM has `role`."""
+    identity = local_identity(cfg)
+    if identity.confirmed and identity.vm is not None and identity.vm.role == role:
+        return identity.vm
+    expected = cfg.vms[role]
+    raise LabRestrictionError(
+        f"Ova naredba mijenja konfiguraciju i smije se pokrenuti samo na stroju '{role}' "
+        f"({expected.hostname}, {expected.ip}). {identity.detail}"
+    )
+
+
+def unified_diff(old: str, new: str, path: str) -> str:
+    """Readable diff of a planned file change (empty if nothing changes)."""
+    return "".join(difflib.unified_diff(
+        old.splitlines(keepends=True),
+        new.splitlines(keepends=True),
+        fromfile=f"{path} (trenutno)",
+        tofile=f"{path} (novo)",
+    ))
+
+
+def backup_file(source: Path, backup_root: Path, now: datetime | None = None) -> Path:
+    """Copy `source` to <backup_root>/<UTC time>/<name>, keeping its metadata.
+
+    An existing backup is never overwritten, and the copy is compared with the
+    original before it is trusted.
+    """
+    stamp = (now or datetime.now(timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
+    target = backup_root / stamp / source.name
+    if target.exists():
+        raise DmarcLabError(f"Sigurnosna kopija {target} već postoji; pokušajte ponovno za sekundu.")
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+    except OSError as exc:
+        raise DmarcLabError(f"Sigurnosnu kopiju datoteke {source} nije moguće izraditi: {exc}") from None
+    if target.read_bytes() != source.read_bytes():
+        raise DmarcLabError(f"Sigurnosna kopija {target} ne odgovara izvorniku {source}.")
+    return target
+
+
+def confirm(
+    question: str,
+    ask: Callable[[str], str] = input,
+    is_interactive: Callable[[], bool] = lambda: sys.stdin.isatty(),
+) -> bool:
+    """Ask a [y/N] question. Without a terminal there is nobody to ask, so refuse."""
+    if not is_interactive():
+        raise DmarcLabError("Izmjena zahtijeva potvrdu, ali ulaz nije terminal. Naredba je prekinuta.")
+    try:
+        answer = ask(f"{question} [y/N]: ")
+    except EOFError:
+        return False
+    return answer.strip().lower() in ("y", "yes", "d", "da")
 
 
 def service_state(name: str) -> tuple[str, str]:

@@ -105,6 +105,42 @@ def cmd_mail_analyze(cfg: LabConfig, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_spf_publish(cfg: LabConfig, args: argparse.Namespace) -> int:
+    system.require_role(cfg, "receiver")
+    change = dns_records.plan_spf_publish(cfg)
+    record = dns_records.build_spf_record(cfg)
+    print(f"Zona: {change.domain} ({change.path})")
+    print(f"SPF zapis: {record}")
+
+    if not change.changed:
+        print("Nema promjene: SPF zapis je već objavljen u bloku 'dmarclab spf'.")
+        return EXIT_OK
+
+    print(system.unified_diff(change.old_text, change.new_text, str(change.path)))
+    dns_records.validate_candidate(change)
+    print("named-checkzone: nova zona je ispravna.")
+
+    if not args.apply:
+        print("Probni prikaz (dry-run): ništa nije promijenjeno. Za primjenu pokrenite ponovno s --apply.")
+        return EXIT_OK
+    if not _running_as_root():
+        raise DmarcLabError("Za --apply naredbu je potrebno pokrenuti sa sudo (pisanje zone i rndc reload).")
+    if not system.confirm("Primijeniti ovu izmjenu zone?"):
+        print("Odustano: ništa nije promijenjeno.")
+        return EXIT_ERROR
+
+    backup = dns_records.apply_zone_change(
+        change, Path(str(cfg.backup_dir)), str(cfg.dns_server), change.domain, record
+    )
+    print(f"SPF zapis je objavljen. Novi serijski broj: {change.new_serial}.")
+    print(f"Sigurnosna kopija prethodne zone: {backup}")
+    return EXIT_OK
+
+
+def _running_as_root() -> bool:
+    return hasattr(os, "geteuid") and os.geteuid() == 0
+
+
 def _print_message(
     label: str,
     message: Message,
@@ -161,6 +197,13 @@ def build_parser() -> argparse.ArgumentParser:
     analyze = mail_commands.add_parser("analyze", help="analiziraj spremljenu poruku (.eml)")
     analyze.add_argument("file", type=Path, help="putanja do .eml datoteke")
     analyze.set_defaults(func=cmd_mail_analyze)
+
+    spf = commands.add_parser("spf", help="SPF zapis domene pošiljatelja (samo na Receiveru)")
+    spf_commands = spf.add_subparsers(dest="spf_command", required=True, metavar="naredba")
+    publish = spf_commands.add_parser("publish", help="objavi SPF zapis u BIND zoni (zadano: samo prikaz izmjene)")
+    publish.add_argument("--apply", action="store_true",
+                         help="stvarno primijeni izmjenu (potrebni sudo i potvrda)")
+    publish.set_defaults(func=cmd_spf_publish)
 
     return parser
 

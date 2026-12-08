@@ -142,6 +142,28 @@ def cmd_dkim_keygen(cfg: LabConfig, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_dkim_export(cfg: LabConfig, args: argparse.Namespace) -> int:
+    sender = system.require_role(cfg, "sender")
+    _require_root("javni zapis je u /etc/dkimkeys, dostupnom samo korisniku root")
+    _, public = dkim.key_paths(cfg.dkim_selector)
+    record = dkim.read_public_record_file(public)     # reads only the PUBLIC .txt file
+
+    out: Path = args.out or cfg.results_dir / f"dkim-{cfg.dkim_selector}.{sender.domain}.txt"
+    if out.suffix == ".private" or dkim.KEY_DIR in out.resolve().parents:
+        raise DmarcLabError(f"Izvoz u {out} nije dopušten: javni zapis se ne sprema uz privatni ključ.")
+    content = record + "\n"
+    if out.exists() and out.read_text(encoding="utf-8") == content:
+        print(f"Nema promjene: {out} već sadrži ovaj javni zapis.")
+    else:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(content, encoding="utf-8", newline="\n")
+        print(f"Javni DKIM zapis spremljen je u {out}.")
+    print(f"  {record}")
+    print("Privatni ključ nije pročitan niti kopiran. Sljedeći korak na Receiveru:")
+    print(f"  python3 -B -m dmarclab dkim publish --file {out}")
+    return EXIT_OK
+
+
 def cmd_dkim_publish(cfg: LabConfig, args: argparse.Namespace) -> int:
     system.require_role(cfg, "receiver")
     record = dkim.read_public_record_file(args.file)
@@ -265,6 +287,12 @@ def build_parser() -> argparse.ArgumentParser:
         "keygen", help="stvori 2048-bitni DKIM ključ (samo Sender, sudo; zadano: samo prikaz)")
     keygen.add_argument("--apply", action="store_true", help="stvarno stvori ključ (potrebna potvrda)")
     keygen.set_defaults(func=cmd_dkim_keygen)
+
+    export = dkim_commands.add_parser(
+        "export", help="spremi javni DKIM zapis u zajedničku mapu (samo Sender, sudo)")
+    export.add_argument("--out", type=Path,
+                        help="izlazna datoteka (zadano: results/dkim-<selektor>.<domena>.txt)")
+    export.set_defaults(func=cmd_dkim_export)
 
     dkim_publish = dkim_commands.add_parser(
         "publish", help="objavi javni DKIM ključ u BIND zoni (samo Receiver; zadano: samo prikaz izmjene)")

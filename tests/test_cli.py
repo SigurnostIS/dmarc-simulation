@@ -156,3 +156,19 @@ def test_dkim_keygen_never_replaces_an_existing_key(sender_keys, monkeypatch, ca
     monkeypatch.setattr(cli.dkim, "private_key_problems", lambda path: ["mora imati dozvole 600"])
     assert cli.main(["dkim", "keygen", "--apply"]) == cli.EXIT_ERROR
     assert "UPOZORENJE: mora imati dozvole 600" in capsys.readouterr().out
+
+
+def test_dkim_export_writes_only_the_public_record(sender_keys, monkeypatch, tmp_path, capsys):
+    read = []
+    monkeypatch.setattr(cli.dkim, "read_public_record_file", lambda path: read.append(path.name) or DKIM_VALUE)
+    out = tmp_path / "shared" / "dkim-mail.tvrtka.test.txt"
+    assert cli.main(["dkim", "export", "--out", str(out)]) == cli.EXIT_OK
+    assert read == ["mail.txt"]                                          # never mail.private
+    assert out.read_text(encoding="utf-8") == DKIM_VALUE + "\n"
+    assert "dkim publish --file" in capsys.readouterr().out
+
+    assert cli.main(["dkim", "export", "--out", str(out)]) == cli.EXIT_OK
+    assert "Nema promjene" in capsys.readouterr().out
+
+    assert cli.main(["dkim", "export", "--out", str(tmp_path / "copy.private")]) == cli.EXIT_ERROR
+    assert "nije dopušten" in capsys.readouterr().err

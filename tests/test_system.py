@@ -70,3 +70,35 @@ def test_require_role_accepts_any_of_several_roles(monkeypatch, cfg):
     pretend_to_be(monkeypatch, "tester.primatelj.test", "192.168.50.30")
     with pytest.raises(LabRestrictionError, match="na jednom od strojeva 'sender'.*'receiver'"):
         system.require_role(cfg, "sender", "receiver")
+
+
+@pytest.fixture
+def systemctl(monkeypatch):
+    calls, failing = [], set()
+
+    def fake_run(args, timeout=15):
+        calls.append(" ".join(args[1:]))
+        return system.CommandResult(tuple(args), 1 if args[1] in failing else 0, "", "boom" if args[1] in failing else "")
+
+    monkeypatch.setattr(system, "run", fake_run)
+    return calls, failing
+
+
+def test_enable_and_restart(systemctl):
+    calls, failing = systemctl
+    system.enable_and_restart("opendkim")
+    assert calls == ["enable opendkim", "restart opendkim"]
+    failing.add("restart")
+    with pytest.raises(DmarcLabError, match="systemctl restart opendkim nije uspio: boom"):
+        system.enable_and_restart("opendkim")
+
+
+@pytest.mark.parametrize(("active", "enabled", "expected"), [
+    ("inactive", "disabled", ["disable opendkim", "stop opendkim"]),     # the lab's starting state
+    ("active", "enabled", ["enable opendkim", "restart opendkim"]),
+    ("failed", "static", ["stop opendkim"]),                             # unusual boot state left alone
+])
+def test_restore_service_returns_to_the_recorded_state(systemctl, active, enabled, expected):
+    calls, _ = systemctl
+    system.restore_service("opendkim", active, enabled)
+    assert calls == expected

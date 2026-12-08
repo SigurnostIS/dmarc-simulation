@@ -146,6 +146,29 @@ def service_state(name: str) -> tuple[str, str]:
     return active, enabled
 
 
+def enable_and_restart(name: str) -> None:
+    """Start a service at boot and (re)start it now; raise if systemctl fails."""
+    _systemctl("enable", name)
+    _systemctl("restart", name)
+
+
+def restore_service(name: str, active: str, enabled: str) -> None:
+    """Return a service to a state recorded by service_state(), e.g. after a failed change.
+
+    Only the plain enabled/disabled boot states are restored; others (static,
+    masked, ...) are never changed by dmarclab and are left as they are.
+    """
+    if enabled in ("enabled", "disabled"):
+        _systemctl("enable" if enabled == "enabled" else "disable", name)
+    _systemctl("restart" if active == "active" else "stop", name)
+
+
+def _systemctl(action: str, name: str) -> None:
+    result = run(["systemctl", action, name], timeout=60)
+    if result.returncode != 0:
+        raise DmarcLabError(f"systemctl {action} {name} nije uspio: {(result.stdout + result.stderr).strip()}")
+
+
 def port_open(ip: str, port: int, timeout: float = 3) -> bool:
     try:
         with socket.create_connection((ip, port), timeout=timeout):

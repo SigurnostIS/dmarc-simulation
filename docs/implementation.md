@@ -375,3 +375,62 @@ upravljaju servisom.
 na `127.0.0.1:8891`). Dok je `opendkim` u `lab.toml` naveden kao neaktivan,
 redak je INFO; nakon provjere u laboratoriju `opendkim` se premješta u
 `services_active` i redak postaje OK ili GREŠKA.
+
+### Provjera faze 3 u laboratoriju
+
+Prije prve primjene napraviti snapshot Sendera i Receivera. Rezultate (izlaze
+naredbi, zaglavlja poruka) spremati u `results/`.
+
+1. Svaka naredba prvo bez `--apply`: prikazuje izmjenu i ništa ne mijenja.
+2. **Sender:** `sudo python3 -B -m dmarclab dkim keygen --apply`, zatim
+   `sudo ls -l /etc/dkimkeys` – `mail.private` mora biti
+   `-rw------- opendkim opendkim`. Ponovno pokretanje mora javiti
+   „Nema promjene“, a ključ ostaje isti.
+3. **Sender:** `sudo python3 -B -m dmarclab dkim export`.
+   **Receiver:** `dkim publish --file … --apply`.
+   **Tester:** `python3 -B -m dmarclab dns show mail._domainkey.tvrtka.test --type TXT`
+   mora vratiti `v=DKIM1; h=sha256; k=rsa; p=…`.
+4. **Sender** – provjera ključa bez aplikacije (ručno):
+   ```
+   sudo opendkim-testkey -d tvrtka.test -s mail -k /etc/dkimkeys/mail.private -vvv
+   sudo openssl pkey -in /etc/dkimkeys/mail.private -pubout -outform DER | base64 -w0
+   ```
+   Prva naredba mora javiti „key OK“ („key not secure“ je očekivan jer nema
+   DNSSEC-a). Izlaz druge mora biti jednak vrijednosti `p=` iz koraka 3.
+5. **Receiver, pa Sender:** `dkim configure --apply` i
+   `postfix milter --apply`. Zatim `sudo postfix check` (bez upozorenja),
+   `systemctl is-active opendkim` (`active`), `systemctl is-enabled opendkim`
+   (`enabled`) i `python3 -B -m dmarclab status` (redak „OpenDKIM“: sluša).
+6. **Potpisivanje** – na Senderu:
+   ```
+   python3 -B -m dmarclab mail send --from zaposlenik@tvrtka.test --to korisnik@primatelj.test --server mail.tvrtka.test --subject "DKIM legitimna"
+   sudo journalctl -u opendkim -n 20 --no-pager
+   ```
+   U zapisniku mora biti „DKIM-Signature field added“, a poruka u
+   `korisnik` Maildiru na Receiveru mora imati
+   `DKIM-Signature: … d=tvrtka.test; s=mail; a=rsa-sha256`.
+7. **Provjera potpisa** – na Testeru:
+   `python3 -B -m dmarclab mail fetch --user korisnik --last 1` mora pokazati
+   `[pouzdano]` i `dkim=pass header.d=tvrtka.test`.
+8. **Negativni slučajevi:**
+   - poruku iz koraka 6 spremiti kao `.eml`, promijeniti joj `Subject` i
+     poslati s Testera izravno Receiveru
+     (`swaks --server mail.primatelj.test --from zaposlenik@tvrtka.test --to korisnik@primatelj.test --data izmijenjena.eml`)
+     – rezultat mora biti `dkim=fail`;
+   - lažnu poruku bez potpisa poslati s Testera izravno Receiveru
+     (`mail send --from direktor@tvrtka.test --to korisnik@primatelj.test`)
+     – rezultat mora biti `dkim=none`;
+   - slanje s Testera preko Sendera prema `primatelj.test`
+     (`--server mail.tvrtka.test`) mora biti odbijeno („Relay access denied“).
+9. **Vraćanje** (na snapshotu): izazvati grešku pri primjeni (npr. privremeno
+   zaustaviti BIND prije `dkim publish --apply` ili pokvariti kopiju za
+   `opendkim -n`) – aplikacija mora vratiti izvornu datoteku, a `opendkim`
+   njegovo prethodno stanje.
+10. **Idempotentnost:** ponovno pokretanje svih naredbi mora javiti
+    „Nema promjene“.
+
+Nakon uspješne provjere u `lab.toml` se `opendkim` premješta iz
+`services_inactive` u `services_active` (Sender i Receiver); to je zaseban
+commit nakon provjere.
+
+Jedinični testovi (Windows): `python -m pytest` – 136 prolaza.

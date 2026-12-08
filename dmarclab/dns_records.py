@@ -176,16 +176,22 @@ def set_managed_block(
     name: str,
     records: list[str],
     exclusive_token: str | None = None,
+    comment: str = ";",
 ) -> str:
     """Insert or replace the dmarclab block `name`; all other lines stay unchanged.
 
-    The block is appended at the end of the zone the first time. Running it
-    again with the same records returns the zone unchanged. If
+    The block is appended at the end of the file the first time. Running it
+    again with the same records returns the text unchanged. If
     `exclusive_token` (e.g. "v=spf1") appears anywhere outside the block, the
     edit is refused, so a record is never published twice.
+
+    `comment` is the file's comment character: ";" for zone files, "#" for
+    configuration files such as opendkim.conf.
     """
     if not _BLOCK_NAME_RE.match(name):
         raise ZoneEditError(f"Neispravno ime bloka: '{name}'.")
+    if comment not in (";", "#"):
+        raise ZoneEditError(f"Nepodržani znak komentara: '{comment}'.")
     if _UNSUPPORTED_DIRECTIVE_RE.search(zone_text):
         raise ZoneEditError("Zona koristi $ORIGIN ili $INCLUDE; automatska izmjena nije podržana.")
     for record in records:
@@ -193,16 +199,16 @@ def set_managed_block(
             # A zone line starting with whitespace silently inherits the previous owner name.
             raise ZoneEditError(f"Zapis mora biti jedan redak s eksplicitnim imenom: '{record}'.")
 
-    begin_re = re.compile(rf"^; BEGIN dmarclab {re.escape(name)}(\s|$)")
-    end_re = re.compile(rf"^; END dmarclab {re.escape(name)}(\s|$)")
+    begin_re = re.compile(rf"^{comment} BEGIN dmarclab {re.escape(name)}(\s|$)")
+    end_re = re.compile(rf"^{comment} END dmarclab {re.escape(name)}(\s|$)")
     lines = zone_text.splitlines(keepends=True)
     begins = [i for i, line in enumerate(lines) if begin_re.match(line)]
     ends = [i for i, line in enumerate(lines) if end_re.match(line)]
 
     block = [
-        f"; BEGIN dmarclab {name} (managed by dmarclab, do not edit by hand)\n",
+        f"{comment} BEGIN dmarclab {name} (managed by dmarclab, do not edit by hand)\n",
         *(record + "\n" for record in records),
-        f"; END dmarclab {name}\n",
+        f"{comment} END dmarclab {name}\n",
     ]
 
     if not begins and not ends:
@@ -213,10 +219,10 @@ def set_managed_block(
     elif len(begins) == 1 and len(ends) == 1 and begins[0] < ends[0]:
         before, after = lines[:begins[0]], lines[ends[0] + 1:]
     else:
-        raise ZoneEditError(f"Oznake bloka 'dmarclab {name}' u zoni nisu ispravne (nedostaju ili su udvostručene).")
+        raise ZoneEditError(f"Oznake bloka 'dmarclab {name}' nisu ispravne (nedostaju ili su udvostručene).")
 
     if exclusive_token is not None:
-        outside = [line for line in before + after if not line.lstrip().startswith(";")]
+        outside = [line for line in before + after if not line.lstrip().startswith(comment)]
         if any(exclusive_token.lower() in line.lower() for line in outside):
             raise ZoneEditError(
                 f"Zapis '{exclusive_token}' već postoji izvan bloka dmarclab {name}; "

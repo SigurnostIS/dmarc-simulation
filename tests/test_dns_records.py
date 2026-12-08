@@ -227,3 +227,17 @@ def test_failed_restore_points_to_the_backup(zone_file, fake_tools, tmp_path):
     fake_tools["fail"]["rndc"] = 2                                 # reload fails, and so does the restore reload
     with pytest.raises(ZoneEditError, match="VRAĆANJE NIJE USPJELO.*sigurnosne kopije"):
         apply(plan(zone_file), tmp_path)
+
+
+def test_managed_block_supports_hash_comments_for_config_files():
+    conf = "Syslog yes\n# Mode sv\n"
+    edited = set_managed_block(conf, "dkim", ["Mode v"], exclusive_token=None, comment="#")
+    assert edited == (
+        "Syslog yes\n# Mode sv\n\n"
+        "# BEGIN dmarclab dkim (managed by dmarclab, do not edit by hand)\nMode v\n# END dmarclab dkim\n"
+    )
+    assert set_managed_block(edited, "dkim", ["Mode v"], comment="#") == edited      # idempotent
+    # "#" comments do not count as records outside the block; ";" markers are not "#" markers
+    assert set_managed_block(edited, "dkim", ["Mode s"], "Mode", comment="#").count("\nMode s\n") == 1
+    with pytest.raises(ZoneEditError, match="Nepodržani znak komentara"):
+        set_managed_block(conf, "dkim", ["Mode v"], comment="//")

@@ -1,0 +1,3 @@
+mail._domainkey	IN	TXT	( "v=DKIM1; h=sha256; k=rsa; "
+	  "p=MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAu0yCP4HjM+e2Hf1JJkAXFk9Kioy5Ok7W8ysgljNodHes7uPrh7b95Zs3AfAK3nIF9kS7llFCcFmHRUdXzFXLE8l5/CIjMNl+YjCHKHV+gTuxchaO3MZ3qYrrb5Jq1esHVGNYTlG+Adl2tqTtMyc6S35t34SMiAa3DCGfxvQlQ6ZunkeBAy/+U/So+3pDHGP2Uhwo4BtQdqo9"
+	  "wujnQ8/sAKnzGJMdmbaITi4jKrQCW5UkLy+6QMfxGAN7hvmYkk4oEU+Ne8oyhmhKDytVUoUmA2ZuwB+t0aYd62LIsEdM3aGWXkuOa2ouN0ljEJUkQYsP6WqNigfFzxgH9XcrWVskCQIDAQAB" )  ; ----- DKIM key mail for tvrtka.test

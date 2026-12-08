@@ -227,3 +227,46 @@ def test_dkim_configure_refuses_on_the_tester(monkeypatch, capsys):
     monkeypatch.setattr(system, "require_role", refuse)
     assert cli.main(["dkim", "configure", "--apply"]) == cli.EXIT_ERROR
     assert "'sender', 'receiver'" in capsys.readouterr().err
+
+
+@pytest.fixture
+def milter_vm(monkeypatch):
+    """The confirmed Sender, as root; planning and apply are stand-ins."""
+    state = {"changed": True, "milter_up": True, "applied": []}
+
+    def plan(cfg, role):
+        settings = {"smtpd_milters": "inet:127.0.0.1:8891"}
+        new = "smtpd_milters = inet:127.0.0.1:8891\n" if state["changed"] else "x = 1\n"
+        return cli.postfix.PostfixChange(Path("/etc/postfix/main.cf"), "x = 1\n", new, settings)
+
+    monkeypatch.setattr(system, "require_role", lambda cfg, *roles: cfg.vms["sender"])
+    monkeypatch.setattr(cli, "_running_as_root", lambda: True)
+    monkeypatch.setattr(cli.postfix, "plan_milter_change", plan)
+    monkeypatch.setattr(system, "port_open", lambda ip, port, timeout=3: state["milter_up"])
+    monkeypatch.setattr(system, "confirm", lambda question: True)
+    monkeypatch.setattr(cli.postfix, "apply_milter_change",
+                        lambda change, backup_root: state["applied"].append(change) or Path("/backup/main.cf"))
+    return state
+
+
+def test_postfix_milter_dry_run_and_apply(milter_vm, capsys):
+    assert cli.main(["postfix", "milter"]) == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert "+smtpd_milters = inet:127.0.0.1:8891" in out and "tempfail" in out and "dry-run" in out
+    assert milter_vm["applied"] == []
+    assert cli.main(["postfix", "milter", "--apply"]) == cli.EXIT_OK
+    assert len(milter_vm["applied"]) == 1
+
+
+def test_postfix_milter_is_refused_while_opendkim_is_not_listening(milter_vm, capsys):
+    milter_vm["milter_up"] = False
+    assert cli.main(["postfix", "milter"]) == cli.EXIT_OK                  # dry-run only warns
+    assert "UPOZORENJE: OpenDKIM ne sluša" in capsys.readouterr().out
+    assert cli.main(["postfix", "milter", "--apply"]) == cli.EXIT_ERROR
+    assert "tempfail" in capsys.readouterr().err and milter_vm["applied"] == []
+
+
+def test_postfix_milter_reports_no_change(milter_vm, capsys):
+    milter_vm["changed"] = False
+    assert cli.main(["postfix", "milter", "--apply"]) == cli.EXIT_OK
+    assert "Nema promjene" in capsys.readouterr().out and milter_vm["applied"] == []

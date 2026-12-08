@@ -10,7 +10,7 @@ import sys
 from email.message import Message
 from pathlib import Path
 
-from . import auth_results, dkim, dns_records, mail, system
+from . import auth_results, dkim, dns_records, mail, postfix, system
 from .config import DEFAULT_CONFIG_PATH, DmarcLabError, LabConfig, load_config
 
 PASSWORD_ENV = "DMARCLAB_PASSWORD"
@@ -198,6 +198,37 @@ def cmd_dkim_configure(cfg: LabConfig, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_postfix_milter(cfg: LabConfig, args: argparse.Namespace) -> int:
+    vm = system.require_role(cfg, "sender", "receiver")
+    change = postfix.plan_milter_change(cfg, vm.role)
+    print(f"Postfix ({change.path}, uloga: {vm.role}):")
+    for name, value in change.settings.items():
+        print(f"  {name} = {value}")
+    print("  milter_default_action se ne mijenja (tempfail: bez OpenDKIM-a pošta čeka u redu).")
+    if not change.changed:
+        print("Nema promjene: Postfix je već povezan s OpenDKIM-om.")
+        return EXIT_OK
+    print(system.unified_diff(change.old_text, change.new_text, str(change.path)))
+
+    milter_up = system.port_open("127.0.0.1", dkim.MILTER_PORT)
+    if not milter_up:
+        print(f"UPOZORENJE: OpenDKIM ne sluša na 127.0.0.1:{dkim.MILTER_PORT}; najprije 'dkim configure --apply'.")
+    if not args.apply:
+        print("Probni prikaz (dry-run): ništa nije promijenjeno. Za primjenu pokrenite ponovno s --apply.")
+        return EXIT_OK
+    if not milter_up:
+        raise DmarcLabError("Primjena odbijena: bez OpenDKIM-a Postfix bi zadržavao svu poštu (tempfail).")
+    _require_root("pisanje main.cf i postfix reload")
+    if not system.confirm("Primijeniti ovu izmjenu Postfixa?"):
+        print("Odustano: ništa nije promijenjeno.")
+        return EXIT_ERROR
+
+    backup = postfix.apply_milter_change(change, Path(str(cfg.backup_dir)))
+    print("Postfix je povezan s OpenDKIM-om (postfix check i postfix reload uspješni).")
+    print(f"Sigurnosna kopija prethodnog main.cf: {backup}")
+    return EXIT_OK
+
+
 def cmd_dkim_publish(cfg: LabConfig, args: argparse.Namespace) -> int:
     system.require_role(cfg, "receiver")
     record = dkim.read_public_record_file(args.file)
@@ -341,6 +372,14 @@ def build_parser() -> argparse.ArgumentParser:
     dkim_publish.add_argument("--apply", action="store_true",
                               help="stvarno primijeni izmjenu (potrebni sudo i potvrda)")
     dkim_publish.set_defaults(func=cmd_dkim_publish)
+
+    postfix_parser = commands.add_parser("postfix", help="povezivanje Postfixa s milterima (Sender i Receiver)")
+    postfix_commands = postfix_parser.add_subparsers(dest="postfix_command", required=True, metavar="naredba")
+    milter = postfix_commands.add_parser(
+        "milter", help="poveži Postfix s OpenDKIM-om za ulogu ovog stroja (zadano: samo prikaz izmjene)")
+    milter.add_argument("--apply", action="store_true",
+                        help="stvarno primijeni izmjenu (potrebni sudo i potvrda)")
+    milter.set_defaults(func=cmd_postfix_milter)
 
     return parser
 

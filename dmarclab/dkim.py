@@ -1,8 +1,9 @@
-"""DKIM public key records for OpenDKIM.
+"""DKIM keys and OpenDKIM configuration.
 
 OpenDKIM does all DKIM cryptography (signing and verification). This module
-never signs or verifies a message and never reads a private key: it only
-handles the PUBLIC key record published as <selector>._domainkey.<domain>.
+never signs or verifies a message and never reads a private key: it handles
+the PUBLIC key record published as <selector>._domainkey.<domain>, asks
+opendkim-genkey to create the key pair, and edits opendkim.conf.
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ import stat
 import tempfile
 from pathlib import Path
 
-from . import system
+from . import dns_records, system
 from .config import DmarcLabError
 
 log = logging.getLogger(__name__)
@@ -217,3 +218,70 @@ def _owner_name(uid: int) -> str:
         return pwd.getpwuid(uid).pw_name
     except KeyError:
         return str(uid)
+
+
+# --------------------------------------------------------------------------
+# opendkim.conf editing (pure text; nothing is written here)
+# --------------------------------------------------------------------------
+
+CONFIG_BLOCK = "dkim"
+
+
+class OpenDkimConfigError(DmarcLabError):
+    """opendkim.conf cannot be edited safely."""
+
+
+def set_config_keys(text: str, settings: dict[str, str | None], disabled_note: str) -> str:
+    """Set OpenDKIM options and return the new configuration text.
+
+    An option that is already active outside the dmarclab block is changed in
+    place; a missing one is added to the '# BEGIN dmarclab dkim' block. A value
+    of None disables an active option by commenting it out, with
+    `disabled_note` as the reason. Options that are active more than once are
+    refused, so OpenDKIM never sees two different values.
+    """
+    lines = text.splitlines(keepends=True)
+    inside = _block_line_numbers(lines)
+    block_records: list[str] = []
+
+    for key, value in settings.items():
+        if value is not None and (not value.strip() or "\n" in value or "\r" in value):
+            raise OpenDkimConfigError(f"Neispravna vrijednost za opciju {key}: '{value}'.")
+        hits = [i for i, line in enumerate(lines) if i not in inside and _option_name(line) == key.lower()]
+        if len(hits) > 1:
+            raise OpenDkimConfigError(f"Opcija {key} je postavljena više puta; uklonite višak ručno.")
+        if not hits:
+            if value is not None:
+                block_records.append(f"{key} {value}")
+            continue
+
+        index = hits[0]
+        ending = "\n" if lines[index].endswith("\n") else ""
+        body = lines[index].rstrip("\r\n")
+        if value is None:
+            lines[index] = f"#{body}  # {disabled_note}{ending}"
+            continue
+        match = re.match(r"^(\s*\S+\s+)(.*?)\s*$", body)
+        if match is None:
+            lines[index] = f"{body} {value}{ending}"
+        elif match.group(2) != value:
+            lines[index] = f"{match.group(1)}{value}{ending}"
+
+    return dns_records.set_managed_block("".join(lines), CONFIG_BLOCK, block_records, None, comment="#")
+
+
+def _option_name(line: str) -> str | None:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        return None
+    return stripped.split(None, 1)[0].lower()
+
+
+def _block_line_numbers(lines: list[str]) -> set[int]:
+    begins = [i for i, line in enumerate(lines) if line.startswith(f"# BEGIN dmarclab {CONFIG_BLOCK}")]
+    ends = [i for i, line in enumerate(lines) if line.startswith(f"# END dmarclab {CONFIG_BLOCK}")]
+    if not begins and not ends:
+        return set()
+    if len(begins) == 1 and len(ends) == 1 and begins[0] < ends[0]:
+        return set(range(begins[0], ends[0] + 1))
+    raise OpenDkimConfigError(f"Oznake bloka 'dmarclab {CONFIG_BLOCK}' nisu ispravne (nedostaju ili su udvostručene).")

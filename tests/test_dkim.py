@@ -187,3 +187,41 @@ def test_private_key_metadata_is_checked_without_reading_it(monkeypatch, tmp_pat
     problems = dkim.private_key_problems(FakeKeyFile(0, 0o644))
     assert any("korisniku opendkim" in p for p in problems) and any("dozvole 600 (trenutno 644)" in p for p in problems)
     assert dkim.private_key_problems(tmp_path / "missing.private") == [f"{tmp_path / 'missing.private'} ne postoji"]
+
+
+# --- opendkim.conf editing ---
+
+CONF = (Path(__file__).parent / "fixtures" / "opendkim.conf.synthetic").read_text(encoding="utf-8")
+NOTE = "disabled by dmarclab: no DNSSEC in the lab"
+
+
+def test_existing_options_change_in_place_and_new_ones_go_to_the_block():
+    settings = {"Socket": "inet:8891@127.0.0.1", "TrustAnchorFile": None, "Mode": "v",
+                "AuthservID": "mail.primatelj.test"}
+    edited = dkim.set_config_keys(CONF, settings, NOTE)
+    expected = (
+        CONF.replace("Socket\t\t\tlocal:/run/opendkim/opendkim.sock", "Socket\t\t\tinet:8891@127.0.0.1")
+            .replace("TrustAnchorFile\t\t/usr/share/dns/root.key",
+                     f"#TrustAnchorFile\t\t/usr/share/dns/root.key  # {NOTE}")
+        + "\n# BEGIN dmarclab dkim (managed by dmarclab, do not edit by hand)\n"
+          "Mode v\nAuthservID mail.primatelj.test\n# END dmarclab dkim\n"
+    )
+    assert edited == expected                                   # commented "#Mode sv" stays as it was
+    assert dkim.set_config_keys(edited, settings, NOTE) == edited     # idempotent
+
+
+def test_option_moved_out_of_the_block_is_not_duplicated():
+    edited = dkim.set_config_keys(CONF, {"Mode": "v"}, NOTE)
+    by_hand = edited.replace("Syslog\t\t\tyes", "Syslog\t\t\tyes\nMode sv")
+    again = dkim.set_config_keys(by_hand, {"Mode": "v"}, NOTE)
+    assert again.count("Mode v") == 1 and "Mode sv" not in again and "\nMode v\n# END" not in again
+
+
+@pytest.mark.parametrize(("text", "settings", "message"), [
+    (CONF + "Socket inet:1@127.0.0.1\n", {"Socket": "inet:8891@127.0.0.1"}, "više puta"),
+    (CONF, {"Mode": "v\nKeyFile /tmp/x"}, "Neispravna vrijednost"),
+    (CONF + "# BEGIN dmarclab dkim\n", {"Mode": "v"}, "Oznake bloka"),
+])
+def test_unsafe_config_edits_are_refused(text, settings, message):
+    with pytest.raises(dkim.OpenDkimConfigError, match=message):
+        dkim.set_config_keys(text, settings, NOTE)

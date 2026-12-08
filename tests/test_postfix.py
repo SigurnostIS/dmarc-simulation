@@ -86,3 +86,48 @@ def test_plan_uses_postconf_on_a_copy_and_is_idempotent(cfg, postfix_dir):
     again = postfix.plan_milter_change(cfg, "sender", postfix_dir["dir"])
     assert not again.changed and postfix_dir["commands"] == [
         "postconf -c -h smtpd_milters non_smtpd_milters mynetworks milter_default_action"]   # no -e
+
+
+@pytest.fixture
+def live_postfix(postfix_dir, monkeypatch):
+    """Like postfix_dir, plus stand-ins for 'postfix check' and 'postfix reload' that can fail."""
+    plain_run = system.run
+    postfix_dir["fail"] = {}
+
+    def run(args, timeout=15):
+        if args[0] != "postfix":
+            return plain_run(args, timeout)
+        postfix_dir["commands"].append(" ".join(args))
+        failures = postfix_dir["fail"].get(args[1], 0)
+        if failures:
+            postfix_dir["fail"][args[1]] = failures - 1
+        return system.CommandResult(tuple(args), 1 if failures else 0, "", "fake failure" if failures else "")
+
+    monkeypatch.setattr(system, "run", run)
+    return postfix_dir
+
+
+def test_apply_writes_checks_reloads_and_keeps_a_backup(cfg, live_postfix, tmp_path):
+    change = postfix.plan_milter_change(cfg, "receiver", live_postfix["dir"])
+    live_postfix["commands"].clear()
+    backup = postfix.apply_milter_change(change, tmp_path / "backups")
+    assert (live_postfix["dir"] / "main.cf").read_text(encoding="utf-8") == change.new_text
+    assert backup.read_text(encoding="utf-8") == MAIN_CF
+    assert live_postfix["commands"][:2] == ["postfix check", "postfix reload"]
+
+
+@pytest.mark.parametrize("failure", ["check", "reload"])
+def test_apply_restores_main_cf_on_failure(cfg, live_postfix, tmp_path, failure):
+    change = postfix.plan_milter_change(cfg, "sender", live_postfix["dir"])
+    live_postfix["fail"][failure] = 1
+    with pytest.raises(postfix.PostfixConfigError, match="je vraćen iz"):
+        postfix.apply_milter_change(change, tmp_path / "backups")
+    assert (live_postfix["dir"] / "main.cf").read_text(encoding="utf-8") == MAIN_CF
+    assert live_postfix["commands"][-1] == "postfix reload"                 # restored config is loaded
+
+
+def test_failed_restore_points_to_the_backup(cfg, live_postfix, tmp_path):
+    change = postfix.plan_milter_change(cfg, "receiver", live_postfix["dir"])
+    live_postfix["fail"]["reload"] = 2
+    with pytest.raises(postfix.PostfixConfigError, match="VRAĆANJE NIJE USPJELO.*sigurnosne kopije"):
+        postfix.apply_milter_change(change, tmp_path / "backups")

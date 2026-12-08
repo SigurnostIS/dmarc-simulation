@@ -90,3 +90,35 @@ def plan_milter_change(cfg: LabConfig, role: str, config_dir: Path = CONFIG_DIR)
             raise PostfixConfigError(f"postconf -e nije uspio: {(result.stdout + result.stderr).strip()}")
         new_text = (Path(tmp) / "main.cf").read_text(encoding="utf-8")
     return PostfixChange(main_cf, old_text, new_text, settings)
+
+
+def apply_milter_change(change: PostfixChange, backup_root: Path) -> Path:
+    """Back up, write, postfix check, reload and confirm the values; restore on any failure.
+
+    Returns the backup path. main.cf is written in place (owner and mode kept).
+    """
+    backup = system.backup_file(change.path, backup_root)
+    try:
+        system.write_in_place(change.path, change.new_text.encode("utf-8"))
+        _postfix("check")
+        _postfix("reload")
+        now = read_params(tuple(change.settings), change.path.parent)
+        if now != change.settings:
+            raise PostfixConfigError(f"Postfix nakon ponovnog učitavanja prijavljuje {now}, a očekivano je {change.settings}.")
+    except (DmarcLabError, OSError) as exc:
+        try:
+            system.write_in_place(change.path, backup.read_bytes())
+            _postfix("reload")
+        except (DmarcLabError, OSError) as restore_exc:
+            raise PostfixConfigError(
+                f"Izmjena nije uspjela ({exc}) i VRAĆANJE NIJE USPJELO ({restore_exc}). "
+                f"Ručno vratite {change.path} iz sigurnosne kopije {backup} i pokrenite 'postfix reload'."
+            ) from None
+        raise PostfixConfigError(f"Izmjena nije uspjela, {change.path} je vraćen iz {backup}. Razlog: {exc}") from None
+    return backup
+
+
+def _postfix(action: str) -> None:
+    result = system.run(["postfix", action], timeout=60)
+    if result.returncode != 0:
+        raise PostfixConfigError(f"postfix {action} nije uspio: {(result.stdout + result.stderr).strip()}")

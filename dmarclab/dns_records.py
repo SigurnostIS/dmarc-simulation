@@ -279,11 +279,33 @@ def plan_zone_block(
 
 def plan_spf_publish(cfg: LabConfig, today: date | None = None) -> ZoneChange:
     """Planned change that publishes the SPF record in the Sender domain's zone."""
+    domain, path = sender_zone(cfg)
+    record = txt_record("@", build_spf_record(cfg))
+    return plan_zone_block(domain, path, "spf", [record], "v=spf1", today)
+
+
+def plan_dkim_publish(cfg: LabConfig, record_value: str, today: date | None = None) -> ZoneChange:
+    """Planned change that publishes a (validated) DKIM public key record.
+
+    The record goes to <selector>._domainkey in the Sender domain's zone, in
+    its own 'dkim' block; a second v=DKIM1 record outside the block is refused.
+    """
+    domain, path = sender_zone(cfg)
+    record = txt_record(dkim_record_owner(cfg), record_value)
+    return plan_zone_block(domain, path, "dkim", [record], "v=DKIM1", today)
+
+
+def dkim_record_owner(cfg: LabConfig) -> str:
+    """Owner name of the DKIM key record, relative to the zone (e.g. mail._domainkey)."""
+    return f"{cfg.dkim_selector}._domainkey"
+
+
+def sender_zone(cfg: LabConfig) -> tuple[str, Path]:
+    """The Sender domain and its zone file on the Receiver, from [zones] in lab.toml."""
     domain = cfg.vms["sender"].domain
     if domain is None or domain not in cfg.zones:
         raise ZoneEditError(f"Datoteka zone za domenu '{domain}' nije navedena u [zones] u lab.toml.")
-    record = txt_record("@", build_spf_record(cfg))
-    return plan_zone_block(domain, Path(str(cfg.zones[domain])), "spf", [record], "v=spf1", today)
+    return domain, Path(str(cfg.zones[domain]))
 
 
 def check_zone(domain: str, path: Path) -> None:

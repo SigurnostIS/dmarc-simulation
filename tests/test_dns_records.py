@@ -1,6 +1,7 @@
 import tomllib
+from dataclasses import replace
 from datetime import date
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 
@@ -15,6 +16,7 @@ from dmarclab.dns_records import (
     find_soa_serial,
     next_serial,
     parse_dig_output,
+    plan_dkim_publish,
     plan_zone_block,
     set_managed_block,
     set_soa_serial,
@@ -241,3 +243,22 @@ def test_managed_block_supports_hash_comments_for_config_files():
     assert set_managed_block(edited, "dkim", ["Mode s"], "Mode", comment="#").count("\nMode s\n") == 1
     with pytest.raises(ZoneEditError, match="Nepodržani znak komentara"):
         set_managed_block(conf, "dkim", ["Mode v"], comment="//")
+
+
+def test_dkim_record_gets_its_own_block_next_to_spf(zone_file):
+    zone_file.write_text(ZONE + SPF_BLOCK, encoding="utf-8", newline="\n")
+    cfg = replace(load_config(DEFAULT_CONFIG_PATH), zones={"tvrtka.test": PurePosixPath(str(zone_file))})
+    value = "v=DKIM1; h=sha256; k=rsa; p=" + "A" * 392          # as long as a 2048-bit key
+    line = txt_record("mail._domainkey", value)
+    assert line.startswith('mail._domainkey IN TXT "v=DKIM1;') and '" "' in line   # two strings
+
+    change = plan_dkim_publish(cfg, value, TODAY)
+    dkim_block = f"\n; BEGIN dmarclab dkim (managed by dmarclab, do not edit by hand)\n{line}\n; END dmarclab dkim\n"
+    assert change.new_text == set_soa_serial(ZONE + SPF_BLOCK + dkim_block, 2026120701)   # SPF block untouched
+
+    zone_file.write_text(change.new_text, encoding="utf-8", newline="\n")
+    assert not plan_dkim_publish(cfg, value, TODAY).changed                                # idempotent
+
+    zone_file.write_text(ZONE + 'other IN TXT "v=DKIM1; p=XYZ"\n', encoding="utf-8", newline="\n")
+    with pytest.raises(ZoneEditError, match="v=DKIM1' već postoji izvan bloka"):
+        plan_dkim_publish(cfg, value, TODAY)

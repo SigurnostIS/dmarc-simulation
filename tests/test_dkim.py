@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from dmarclab import dkim, system
-from dmarclab.config import DEFAULT_CONFIG_PATH, load_config
+from dmarclab.config import DEFAULT_CONFIG_PATH, DmarcLabError, load_config
 from dmarclab.dkim import DkimKeyError, normalize_public_record, parse_tags, record_from_genkey_txt
 
 # Throwaway 2048-bit PUBLIC key in opendkim-genkey format; its private key was never kept.
@@ -239,3 +239,76 @@ def test_sender_signs_only_its_own_mail_and_receiver_only_verifies():
     assert receiver["AuthservID"] in cfg.trusted_authserv_ids()       # auth_results trusts its results
     with pytest.raises(dkim.OpenDkimConfigError, match="tester"):
         dkim.opendkim_settings(cfg, "tester")
+
+
+# --- Applying opendkim.conf: opendkim -n, systemctl and the milter port are replaced ---
+
+@pytest.fixture
+def opendkim_host(monkeypatch, tmp_path):
+    """A temporary opendkim.conf on a VM where opendkim starts out stopped and disabled."""
+    state = {"commands": [], "fail": set(), "port_up": True, "restored": []}
+    conf = tmp_path / "opendkim.conf"
+    conf.write_text(CONF, encoding="utf-8", newline="\n")
+    state["conf"] = conf
+
+    def fake_run(args, timeout=15):
+        name = "opendkim -n" if args[0] == "opendkim" else " ".join(args[:2])
+        state["commands"].append(name)
+        failed = name in state["fail"]
+        return system.CommandResult(tuple(args), 1 if failed else 0, "", "fake failure" if failed else "")
+
+    def fake_wait(ip, port, attempts, delay):
+        state["commands"].append(f"wait {ip}:{port}")
+        if not state["port_up"]:
+            raise DmarcLabError("ništa ne prihvaća veze")
+
+    monkeypatch.setattr(system, "run", fake_run)
+    monkeypatch.setattr(system, "service_state", lambda name: ("inactive", "disabled"))
+    monkeypatch.setattr(system, "wait_for_port", fake_wait)
+    real_restore = system.restore_service
+    monkeypatch.setattr(system, "restore_service",
+                        lambda name, active, enabled: state["restored"].append((active, enabled))
+                        or real_restore(name, active, enabled))
+    return state
+
+
+def receiver_change(conf):
+    return dkim.plan_opendkim_config(load_config(DEFAULT_CONFIG_PATH), "receiver", conf)
+
+
+def test_plan_does_not_write_and_candidate_is_checked_in_a_temporary_file(opendkim_host):
+    change = receiver_change(opendkim_host["conf"])
+    assert change.changed and "Mode v" in change.new_text and "AuthservID mail.primatelj.test" in change.new_text
+    assert opendkim_host["conf"].read_text(encoding="utf-8") == CONF
+    opendkim_host["fail"].add("opendkim -n")
+    with pytest.raises(dkim.OpenDkimConfigError, match="opendkim -n je odbio"):
+        dkim.validate_candidate(change)
+    assert opendkim_host["conf"].read_text(encoding="utf-8") == CONF
+
+
+def test_apply_writes_checks_restarts_and_waits_for_the_milter(opendkim_host, tmp_path):
+    change = receiver_change(opendkim_host["conf"])
+    backup = dkim.apply_opendkim_config(change, tmp_path / "backups", attempts=1, delay=0)
+    assert opendkim_host["conf"].read_text(encoding="utf-8") == change.new_text
+    assert backup.read_text(encoding="utf-8") == CONF
+    assert opendkim_host["commands"] == ["opendkim -n", "systemctl enable", "systemctl restart",
+                                         "wait 127.0.0.1:8891"]
+
+
+@pytest.mark.parametrize("failure", ["opendkim -n", "systemctl restart", "port"])
+def test_apply_restores_file_and_service_state_on_any_failure(opendkim_host, tmp_path, failure):
+    if failure == "port":
+        opendkim_host["port_up"] = False
+    else:
+        opendkim_host["fail"].add(failure)
+    with pytest.raises(dkim.OpenDkimConfigError, match=r"vraćen iz .* prethodno stanje \(inactive, disabled\)"):
+        dkim.apply_opendkim_config(receiver_change(opendkim_host["conf"]), tmp_path / "backups", 1, 0)
+    assert opendkim_host["conf"].read_text(encoding="utf-8") == CONF
+    assert opendkim_host["restored"] == [("inactive", "disabled")]
+    assert opendkim_host["commands"][-2:] == ["systemctl disable", "systemctl stop"]
+
+
+def test_failed_restore_points_to_the_backup(opendkim_host, tmp_path):
+    opendkim_host["fail"].update({"systemctl restart", "systemctl stop"})
+    with pytest.raises(dkim.OpenDkimConfigError, match="VRAĆANJE NIJE USPJELO.*sigurnosne kopije"):
+        dkim.apply_opendkim_config(receiver_change(opendkim_host["conf"]), tmp_path / "backups", 1, 0)

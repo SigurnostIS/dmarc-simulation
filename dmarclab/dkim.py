@@ -15,6 +15,7 @@ import re
 import shutil
 import stat
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
 
 from . import dns_records, system
@@ -322,3 +323,75 @@ def opendkim_settings(cfg: LabConfig, role: str) -> dict[str, str | None]:
     if role == "receiver":
         return {**common, "Mode": "v", "AuthservID": cfg.vms["receiver"].hostname}
     raise OpenDkimConfigError(f"OpenDKIM se konfigurira samo na Senderu i Receiveru, ne na '{role}'.")
+
+
+# --------------------------------------------------------------------------
+# Applying the OpenDKIM configuration (the caller checks the VM role)
+# --------------------------------------------------------------------------
+
+SERVICE = "opendkim"
+
+
+@dataclass(frozen=True)
+class ConfigChange:
+    path: Path
+    old_text: str
+    new_text: str
+
+    @property
+    def changed(self) -> bool:
+        return self.old_text != self.new_text
+
+
+def plan_opendkim_config(cfg: LabConfig, role: str, path: Path = CONFIG_PATH) -> ConfigChange:
+    """Compute the new opendkim.conf for this role without writing anything."""
+    try:
+        old_text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise OpenDkimConfigError(f"Datoteku {path} nije moguće pročitati: {exc}") from None
+    return ConfigChange(path, old_text, set_config_keys(old_text, opendkim_settings(cfg, role), TRUST_ANCHOR_NOTE))
+
+
+def check_config(path: Path) -> None:
+    """Let OpenDKIM itself parse the configuration (opendkim -n) and raise if it refuses."""
+    result = system.run(["opendkim", "-n", "-x", str(path)])
+    if result.returncode != 0:
+        output = (result.stdout + result.stderr).strip()
+        raise OpenDkimConfigError(f"opendkim -n je odbio konfiguraciju {path}:\n{output}")
+
+
+def validate_candidate(change: ConfigChange) -> None:
+    """Check the NEW configuration in a temporary file, before the live file is touched."""
+    with tempfile.TemporaryDirectory() as tmp:
+        candidate = Path(tmp) / change.path.name
+        candidate.write_text(change.new_text, encoding="utf-8", newline="\n")
+        check_config(candidate)
+
+
+def apply_opendkim_config(change: ConfigChange, backup_root: Path, attempts: int = 10, delay: float = 1.0) -> Path:
+    """Back up, write, check, enable + restart and wait for the milter; undo everything on failure.
+
+    On failure the file is restored and the service returns to the state it
+    had before (for the lab: stopped and disabled). Returns the backup path.
+    """
+    active, enabled = system.service_state(SERVICE)
+    backup = system.backup_file(change.path, backup_root)
+    try:
+        system.write_in_place(change.path, change.new_text.encode("utf-8"))
+        check_config(change.path)
+        system.enable_and_restart(SERVICE)
+        system.wait_for_port("127.0.0.1", MILTER_PORT, attempts, delay)
+    except (DmarcLabError, OSError) as exc:
+        try:
+            system.write_in_place(change.path, backup.read_bytes())
+            system.restore_service(SERVICE, active, enabled)
+        except (DmarcLabError, OSError) as restore_exc:
+            raise OpenDkimConfigError(
+                f"Izmjena nije uspjela ({exc}) i VRAĆANJE NIJE USPJELO ({restore_exc}). "
+                f"Ručno vratite {change.path} iz sigurnosne kopije {backup}."
+            ) from None
+        raise OpenDkimConfigError(
+            f"Izmjena nije uspjela; {change.path} je vraćen iz {backup}, a servis {SERVICE} "
+            f"u prethodno stanje ({active}, {enabled}). Razlog: {exc}"
+        ) from None
+    return backup

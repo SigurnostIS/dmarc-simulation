@@ -18,7 +18,7 @@ import tempfile
 from pathlib import Path
 
 from . import dns_records, system
-from .config import DmarcLabError
+from .config import DmarcLabError, LabConfig
 
 log = logging.getLogger(__name__)
 
@@ -285,3 +285,40 @@ def _block_line_numbers(lines: list[str]) -> set[int]:
     if len(begins) == 1 and len(ends) == 1 and begins[0] < ends[0]:
         return set(range(begins[0], ends[0] + 1))
     raise OpenDkimConfigError(f"Oznake bloka 'dmarclab {CONFIG_BLOCK}' nisu ispravne (nedostaju ili su udvostručene).")
+
+
+# --------------------------------------------------------------------------
+# OpenDKIM settings for each mail server role
+# --------------------------------------------------------------------------
+
+CONFIG_PATH = Path("/etc/opendkim.conf")
+MILTER_PORT = 8891
+# TCP on loopback: Postfix's smtpd and cleanup run chrooted in /var/spool/postfix
+# and cannot reach the package's default socket under /run/opendkim.
+OPENDKIM_SOCKET = f"inet:{MILTER_PORT}@127.0.0.1"
+TRUST_ANCHOR_NOTE = "disabled by dmarclab: the isolated lab has no DNSSEC and cannot reach the DNS root"
+
+
+def opendkim_settings(cfg: LabConfig, role: str) -> dict[str, str | None]:
+    """opendkim.conf options for the Sender (sign only) or the Receiver (verify only)."""
+    common: dict[str, str | None] = {
+        "Socket": OPENDKIM_SOCKET,
+        # OpenDKIM resolves DNS itself (libunbound), not through systemd-resolved.
+        "Nameservers": str(cfg.dns_server),
+        "TrustAnchorFile": None,
+    }
+    if role == "sender":
+        sender = cfg.vms["sender"]
+        assert sender.domain is not None
+        return {
+            **common,
+            "Mode": "s",
+            "Domain": sender.domain,
+            "Selector": cfg.dkim_selector,
+            "KeyFile": f"{KEY_DIR.as_posix()}/{cfg.dkim_selector}.private",
+            # Only mail submitted on the Sender itself is signed; the Tester stays untrusted.
+            "InternalHosts": f"127.0.0.1,{sender.ip}",
+        }
+    if role == "receiver":
+        return {**common, "Mode": "v", "AuthservID": cfg.vms["receiver"].hostname}
+    raise OpenDkimConfigError(f"OpenDKIM se konfigurira samo na Senderu i Receiveru, ne na '{role}'.")

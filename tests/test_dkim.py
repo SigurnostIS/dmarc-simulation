@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from dmarclab import dkim, system
+from dmarclab.config import DEFAULT_CONFIG_PATH, load_config
 from dmarclab.dkim import DkimKeyError, normalize_public_record, parse_tags, record_from_genkey_txt
 
 # Throwaway 2048-bit PUBLIC key in opendkim-genkey format; its private key was never kept.
@@ -225,3 +226,16 @@ def test_option_moved_out_of_the_block_is_not_duplicated():
 def test_unsafe_config_edits_are_refused(text, settings, message):
     with pytest.raises(dkim.OpenDkimConfigError, match=message):
         dkim.set_config_keys(text, settings, NOTE)
+
+
+def test_sender_signs_only_its_own_mail_and_receiver_only_verifies():
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    sender = dkim.opendkim_settings(cfg, "sender")
+    receiver = dkim.opendkim_settings(cfg, "receiver")
+    common = {"Socket": "inet:8891@127.0.0.1", "Nameservers": "192.168.50.20", "TrustAnchorFile": None}
+    assert sender == {**common, "Mode": "s", "Domain": "tvrtka.test", "Selector": "mail",
+                      "KeyFile": "/etc/dkimkeys/mail.private", "InternalHosts": "127.0.0.1,192.168.50.10"}
+    assert receiver == {**common, "Mode": "v", "AuthservID": "mail.primatelj.test"}
+    assert receiver["AuthservID"] in cfg.trusted_authserv_ids()       # auth_results trusts its results
+    with pytest.raises(dkim.OpenDkimConfigError, match="tester"):
+        dkim.opendkim_settings(cfg, "tester")

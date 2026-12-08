@@ -1,4 +1,5 @@
 import base64
+import os
 import shutil
 from pathlib import Path
 
@@ -110,3 +111,79 @@ def test_record_file_with_a_private_key_or_junk_is_refused(monkeypatch, tmp_path
         dkim.read_public_record_file(big)
     with pytest.raises(DkimKeyError, match="nije moguće pročitati"):
         dkim.read_public_record_file(tmp_path / "missing.txt")
+
+
+# --- Key generation: opendkim-genkey, chown and openssl are replaced by stand-ins ---
+
+@pytest.fixture
+def genkey(monkeypatch, tmp_path):
+    """Fake opendkim-genkey that writes a dummy private file and the fixture public record."""
+    state = {"commands": [], "owner_calls": [], "fail": False, "bits": "2048"}
+
+    def fake_run(args, timeout=15):
+        state["commands"].append(args[0])
+        if args[0] == "openssl":
+            return system.CommandResult(tuple(args), 0, RSA_2048.replace("2048", state["bits"]), "")
+        if state["fail"]:
+            return system.CommandResult(tuple(args), 1, "", "genkey failed")
+        out = Path(args[args.index("-D") + 1])
+        selector = args[args.index("-s") + 1]
+        (out / f"{selector}.private").write_text("dummy, not a key\n", encoding="utf-8")
+        (out / f"{selector}.txt").write_text(GENKEY_TXT, encoding="utf-8")
+        return system.CommandResult(tuple(args), 0, "", "")
+
+    monkeypatch.setattr(system, "run", fake_run)
+    monkeypatch.setattr(dkim, "_set_owner_and_mode",
+                        lambda path, owner, mode: state["owner_calls"].append((path.name, owner, oct(mode))))
+    key_dir = tmp_path / "dkimkeys"
+    key_dir.mkdir()
+    state["key_dir"] = key_dir
+    return state
+
+
+def test_key_is_generated_checked_and_moved_into_place(genkey):
+    key_dir = genkey["key_dir"]
+    public = dkim.generate_key("tvrtka.test", "mail", key_dir)
+    assert public == key_dir / "mail.txt"
+    assert sorted(p.name for p in key_dir.iterdir()) == ["mail.private", "mail.txt"]   # temp folder removed
+    assert genkey["commands"] == ["opendkim-genkey", "openssl"]                       # checked before moving
+    assert genkey["owner_calls"] == [("mail.private", "opendkim", "0o600"), ("mail.txt", "opendkim", "0o644")]
+
+
+def test_existing_key_is_never_overwritten(genkey):
+    key_dir = genkey["key_dir"]
+    (key_dir / "mail.private").write_text("existing\n", encoding="utf-8")
+    with pytest.raises(DkimKeyError, match="nikad ne prepisuje"):
+        dkim.generate_key("tvrtka.test", "mail", key_dir)
+    assert genkey["commands"] == []
+    assert (key_dir / "mail.private").read_text(encoding="utf-8") == "existing\n"
+
+
+@pytest.mark.parametrize(("problem", "message"), [("fail", "opendkim-genkey nije uspio"), ("bits", "1024 bita")])
+def test_failed_or_wrong_key_leaves_nothing_behind(genkey, problem, message):
+    if problem == "fail":
+        genkey["fail"] = True
+    else:
+        genkey["bits"] = "1024"
+    with pytest.raises(DkimKeyError, match=message):
+        dkim.generate_key("tvrtka.test", "mail", genkey["key_dir"])
+    assert list(genkey["key_dir"].iterdir()) == []
+
+
+class FakeKeyFile:
+    def __init__(self, uid, mode):
+        self.uid, self.mode = uid, mode
+
+    def stat(self):
+        return os.stat_result((0o100000 | self.mode, 0, 0, 1, self.uid, self.uid, 0, 0, 0, 0))
+
+    def __str__(self):
+        return "/etc/dkimkeys/mail.private"
+
+
+def test_private_key_metadata_is_checked_without_reading_it(monkeypatch, tmp_path):
+    monkeypatch.setattr(dkim, "_owner_name", lambda uid: {112: "opendkim"}.get(uid, "root"))
+    assert dkim.private_key_problems(FakeKeyFile(112, 0o600)) == []
+    problems = dkim.private_key_problems(FakeKeyFile(0, 0o644))
+    assert any("korisniku opendkim" in p for p in problems) and any("dozvole 600 (trenutno 644)" in p for p in problems)
+    assert dkim.private_key_problems(tmp_path / "missing.private") == [f"{tmp_path / 'missing.private'} ne postoji"]

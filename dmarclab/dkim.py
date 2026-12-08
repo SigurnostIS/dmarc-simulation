@@ -8,14 +8,22 @@ handles the PUBLIC key record published as <selector>._domainkey.<domain>.
 from __future__ import annotations
 
 import binascii
+import logging
+import os
 import re
+import shutil
+import stat
 import tempfile
 from pathlib import Path
 
 from . import system
 from .config import DmarcLabError
 
+log = logging.getLogger(__name__)
+
 KEY_BITS = 2048
+KEY_DIR = Path("/etc/dkimkeys")   # Ubuntu's OpenDKIM key directory (opendkim:opendkim, 700)
+KEY_OWNER = "opendkim"
 
 _ALLOWED_TAGS = ("v", "h", "k", "p")
 _QUOTED_RE = re.compile(r'"([^"]*)"')
@@ -122,3 +130,90 @@ def rsa_key_bits(der: bytes) -> int:
     if match is None or "Modulus:" not in result.stdout:
         raise DkimKeyError("Javni ključ nije RSA ključ.")
     return int(match.group(1))
+
+
+# --------------------------------------------------------------------------
+# Key pair on the Sender (the private key is never read by Python)
+# --------------------------------------------------------------------------
+
+def key_paths(selector: str, key_dir: Path = KEY_DIR) -> tuple[Path, Path]:
+    """(private key, public record) as named by opendkim-genkey."""
+    return key_dir / f"{selector}.private", key_dir / f"{selector}.txt"
+
+
+def generate_key(domain: str, selector: str, key_dir: Path = KEY_DIR, owner: str = KEY_OWNER) -> Path:
+    """Create a 2048-bit RSA key pair with opendkim-genkey and return the public record path.
+
+    The pair is generated in a private temporary folder inside key_dir, checked,
+    given to `owner` (private key mode 600) and only then moved into place. An
+    existing key is never overwritten; key rotation is out of scope.
+    """
+    private, public = key_paths(selector, key_dir)
+    for path in (private, public):
+        if path.exists():
+            raise DkimKeyError(f"{path} već postoji; postojeći ključ se nikad ne prepisuje.")
+
+    work = Path(tempfile.mkdtemp(prefix=".dmarclab-", dir=key_dir))
+    try:
+        result = system.run(["opendkim-genkey", "-b", str(KEY_BITS), "-h", "sha256",
+                             "-d", domain, "-s", selector, "-D", str(work)])
+        new_private, new_public = key_paths(selector, work)
+        if result.returncode != 0 or not new_private.is_file() or not new_public.is_file():
+            raise DkimKeyError(f"opendkim-genkey nije uspio: {(result.stdout + result.stderr).strip()}")
+        normalize_public_record(record_from_genkey_txt(new_public.read_text(encoding="utf-8")))
+
+        _set_owner_and_mode(new_private, owner, 0o600)
+        _set_owner_and_mode(new_public, owner, 0o644)
+        _move_without_overwriting(new_public, public)
+        try:
+            _move_without_overwriting(new_private, private)
+        except OSError:
+            public.unlink()
+            raise
+    except OSError as exc:
+        raise DkimKeyError(f"DKIM ključ nije moguće spremiti u {key_dir}: {exc}") from None
+    finally:
+        try:
+            shutil.rmtree(work)
+        except OSError as exc:
+            log.warning("Privremenu mapu %s nije moguće ukloniti: %s", work, exc)
+    return public
+
+
+def private_key_problems(path: Path, owner: str = KEY_OWNER) -> list[str]:
+    """What is wrong with the private key file (missing, owner, mode); empty if nothing.
+
+    Only the file's metadata is inspected, never its content.
+    """
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return [f"{path} ne postoji"]
+    except OSError as exc:
+        return [f"{path} nije moguće provjeriti: {exc}"]
+    problems = []
+    if _owner_name(info.st_uid) != owner:
+        problems.append(f"{path} mora pripadati korisniku {owner}")
+    if stat.S_IMODE(info.st_mode) != 0o600:
+        problems.append(f"{path} mora imati dozvole 600 (trenutno {stat.S_IMODE(info.st_mode):o})")
+    return problems
+
+
+def _set_owner_and_mode(path: Path, owner: str, mode: int) -> None:
+    shutil.chown(path, owner, owner)
+    os.chmod(path, mode)
+
+
+def _move_without_overwriting(source: Path, target: Path) -> None:
+    """A hard link fails if the target exists, so a key appearing meanwhile is never replaced."""
+    os.link(source, target)
+    source.unlink()
+
+
+def _owner_name(uid: int) -> str:
+    import pwd  # Unix only; the key checks run on the Sender VM
+
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return str(uid)

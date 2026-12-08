@@ -222,6 +222,7 @@ def status(cfg: LabConfig) -> list[StatusLine]:
         lines.extend(_service_lines(vm.services_active, vm.services_inactive))
         if vm.is_mail_server:
             lines.extend(_milter_lines())
+            lines.append(_opendkim_listener_line(vm))
     elif identity is not None:
         lines.append(StatusLine(INFO, "Servisi", "Provjera servisa preskočena jer uloga stroja nije potvrđena."))
 
@@ -259,6 +260,18 @@ def _service_lines(active: tuple[str, ...], inactive: tuple[str, ...]) -> list[S
             f"{name}: {state} ({enabled}) – instaliran, namjerno neaktivan u ovoj fazi projekta",
         ))
     return lines
+
+
+OPENDKIM_MILTER_PORT = 8891   # same as dkim.MILTER_PORT (system must not import dkim)
+
+
+def _opendkim_listener_line(vm: VmConfig) -> StatusLine:
+    """Is the OpenDKIM milter reachable where Postfix expects it (127.0.0.1:8891)?"""
+    listening = port_open("127.0.0.1", OPENDKIM_MILTER_PORT, timeout=1)
+    text = f"milter na 127.0.0.1:{OPENDKIM_MILTER_PORT}: {'sluša' if listening else 'ne sluša'}"
+    if "opendkim" in vm.services_active:
+        return StatusLine(OK if listening else ERROR, "OpenDKIM", text)
+    return StatusLine(INFO, "OpenDKIM", f"{text} (opendkim još nije označen kao aktivan u lab.toml)")
 
 
 def _milter_lines() -> list[StatusLine]:

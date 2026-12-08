@@ -102,3 +102,22 @@ def test_restore_service_returns_to_the_recorded_state(systemctl, active, enable
     calls, _ = systemctl
     system.restore_service("opendkim", active, enabled)
     assert calls == expected
+
+
+def test_wait_for_port_retries_until_the_listener_is_up(monkeypatch):
+    answers = iter([False, False, True])
+    monkeypatch.setattr(system, "port_open", lambda ip, port, timeout=3: next(answers))
+    system.wait_for_port("127.0.0.1", 8891, attempts=3, delay=0)
+
+    monkeypatch.setattr(system, "port_open", lambda ip, port, timeout=3: False)
+    with pytest.raises(DmarcLabError, match="127.0.0.1:8891 ništa ne prihvaća veze ni nakon 2 pokušaja"):
+        system.wait_for_port("127.0.0.1", 8891, attempts=2, delay=0)
+
+
+def test_wait_for_port_with_a_real_listener():
+    import socket
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        system.wait_for_port("127.0.0.1", listener.getsockname()[1], attempts=1, delay=0)

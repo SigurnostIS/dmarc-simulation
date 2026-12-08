@@ -12,6 +12,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -175,6 +176,16 @@ def port_open(ip: str, port: int, timeout: float = 3) -> bool:
             return True
     except OSError:
         return False
+
+
+def wait_for_port(ip: str, port: int, attempts: int = 10, delay: float = 1.0) -> None:
+    """Wait until something accepts TCP connections on ip:port (e.g. a restarted milter)."""
+    for attempt in range(attempts):
+        if port_open(ip, port, timeout=1):
+            return
+        if attempt < attempts - 1:
+            time.sleep(delay)
+    raise DmarcLabError(f"Na {ip}:{port} ništa ne prihvaća veze ni nakon {attempts} pokušaja.")
 
 
 def status(cfg: LabConfig) -> list[StatusLine]:

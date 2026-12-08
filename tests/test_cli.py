@@ -58,3 +58,10 @@ def test_spf_publish_apply_stops_when_not_confirmed(receiver, monkeypatch, capsy
     assert cli.main(["spf", "publish", "--apply"]) == cli.EXIT_ERROR
     assert "Odustano" in capsys.readouterr().out
     assert receiver.read_text(encoding="utf-8") == ZONE
+
+
+def test_spf_publish_reports_no_change_when_already_published(receiver, capsys):
+    receiver.write_text(dns_records.plan_spf_publish(None).new_text, encoding="utf-8", newline="\n")
+    assert cli.main(["spf", "publish", "--apply"]) == cli.EXIT_OK      # nothing to apply, no sudo needed
+    out = capsys.readouterr().out
+    assert "Nema promjene: SPF zapis je već objavljen" in out and "---" not in out

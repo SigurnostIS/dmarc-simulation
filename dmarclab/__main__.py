@@ -109,11 +109,23 @@ def cmd_spf_publish(cfg: LabConfig, args: argparse.Namespace) -> int:
     system.require_role(cfg, "receiver")
     change = dns_records.plan_spf_publish(cfg)
     record = dns_records.build_spf_record(cfg)
+    return _publish_zone_change(cfg, args, change, "SPF", change.domain, record)
+
+
+def _publish_zone_change(
+    cfg: LabConfig,
+    args: argparse.Namespace,
+    change: dns_records.ZoneChange,
+    label: str,
+    verify_name: str,
+    record: str,
+) -> int:
+    """Shared flow: show, validate, then (with --apply, sudo and confirmation) publish."""
     print(f"Zona: {change.domain} ({change.path})")
-    print(f"SPF zapis: {record}")
+    print(f"{label} zapis ({verify_name}): {record}")
 
     if not change.changed:
-        print("Nema promjene: SPF zapis je već objavljen u bloku 'dmarclab spf'.")
+        print(f"Nema promjene: {label} zapis je već objavljen u bloku dmarclab.")
         return EXIT_OK
 
     print(system.unified_diff(change.old_text, change.new_text, str(change.path)))
@@ -130,9 +142,9 @@ def cmd_spf_publish(cfg: LabConfig, args: argparse.Namespace) -> int:
         return EXIT_ERROR
 
     backup = dns_records.apply_zone_change(
-        change, Path(str(cfg.backup_dir)), str(cfg.dns_server), change.domain, record
+        change, Path(str(cfg.backup_dir)), str(cfg.dns_server), verify_name, record
     )
-    print(f"SPF zapis je objavljen. Novi serijski broj: {change.new_serial}.")
+    print(f"{label} zapis je objavljen. Novi serijski broj: {change.new_serial}.")
     print(f"Sigurnosna kopija prethodne zone: {backup}")
     return EXIT_OK
 

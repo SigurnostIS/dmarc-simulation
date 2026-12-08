@@ -10,7 +10,7 @@ import sys
 from email.message import Message
 from pathlib import Path
 
-from . import auth_results, dns_records, mail, system
+from . import auth_results, dkim, dns_records, mail, system
 from .config import DEFAULT_CONFIG_PATH, DmarcLabError, LabConfig, load_config
 
 PASSWORD_ENV = "DMARCLAB_PASSWORD"
@@ -110,6 +110,14 @@ def cmd_spf_publish(cfg: LabConfig, args: argparse.Namespace) -> int:
     change = dns_records.plan_spf_publish(cfg)
     record = dns_records.build_spf_record(cfg)
     return _publish_zone_change(cfg, args, change, "SPF", change.domain, record)
+
+
+def cmd_dkim_publish(cfg: LabConfig, args: argparse.Namespace) -> int:
+    system.require_role(cfg, "receiver")
+    record = dkim.read_public_record_file(args.file)
+    change = dns_records.plan_dkim_publish(cfg, record)
+    name = f"{dns_records.dkim_record_owner(cfg)}.{change.domain}"
+    return _publish_zone_change(cfg, args, change, "DKIM", name, record)
 
 
 def _publish_zone_change(
@@ -216,6 +224,16 @@ def build_parser() -> argparse.ArgumentParser:
     publish.add_argument("--apply", action="store_true",
                          help="stvarno primijeni izmjenu (potrebni sudo i potvrda)")
     publish.set_defaults(func=cmd_spf_publish)
+
+    dkim_parser = commands.add_parser("dkim", help="DKIM ključ i OpenDKIM (Sender potpisuje, Receiver provjerava)")
+    dkim_commands = dkim_parser.add_subparsers(dest="dkim_command", required=True, metavar="naredba")
+    dkim_publish = dkim_commands.add_parser(
+        "publish", help="objavi javni DKIM ključ u BIND zoni (samo Receiver; zadano: samo prikaz izmjene)")
+    dkim_publish.add_argument("--file", type=Path, required=True,
+                              help="datoteka s javnim ključem (izlaz naredbe 'dkim export' na Senderu)")
+    dkim_publish.add_argument("--apply", action="store_true",
+                              help="stvarno primijeni izmjenu (potrebni sudo i potvrda)")
+    dkim_publish.set_defaults(func=cmd_dkim_publish)
 
     return parser
 

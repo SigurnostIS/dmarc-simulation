@@ -88,6 +88,27 @@ def normalize_public_record(value: str) -> str:
     return f"v=DKIM1; h=sha256; k=rsa; p={key}"
 
 
+MAX_RECORD_FILE_BYTES = 8192
+
+
+def read_public_record_file(path: Path) -> str:
+    """Read a public key record file (dkim export output or opendkim-genkey .txt).
+
+    A file that looks like a private key is refused without showing its content.
+    """
+    try:
+        size = path.stat().st_size
+        if size > MAX_RECORD_FILE_BYTES:
+            raise DkimKeyError(f"Datoteka {path} je prevelika za DKIM zapis ({size} bajtova).")
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise DkimKeyError(f"Datoteku {path} nije moguće pročitati kao tekst: {exc}") from None
+    if "PRIVATE KEY" in text:
+        raise DkimKeyError(f"Datoteka {path} sadrži PRIVATNI ključ; on nikad ne smije napustiti Sender.")
+    value = record_from_genkey_txt(text) if "(" in text else text.strip()
+    return normalize_public_record(value)
+
+
 def rsa_key_bits(der: bytes) -> int:
     """Size of an RSA public key (DER SubjectPublicKeyInfo), as reported by openssl."""
     with tempfile.TemporaryDirectory() as tmp:

@@ -82,3 +82,31 @@ def test_tags_keep_their_order():
 @pytest.mark.skipif(shutil.which("openssl") is None, reason="openssl nije instaliran")
 def test_real_openssl_reports_the_fixture_as_2048_bit_rsa():
     assert dkim.rsa_key_bits(base64.b64decode(KEY)) == 2048
+
+
+def test_record_file_may_be_an_export_or_a_genkey_file(monkeypatch, tmp_path):
+    monkeypatch.setattr(system, "run", openssl_reports(RSA_2048))
+    expected = f"v=DKIM1; h=sha256; k=rsa; p={KEY}"
+    export = tmp_path / "dkim-mail.tvrtka.test.txt"
+    export.write_text(expected + "\n", encoding="utf-8")
+    genkey = tmp_path / "mail.txt"
+    genkey.write_text(GENKEY_TXT, encoding="utf-8")
+    assert dkim.read_public_record_file(export) == expected
+    assert dkim.read_public_record_file(genkey) == expected
+
+
+def test_record_file_with_a_private_key_or_junk_is_refused(monkeypatch, tmp_path):
+    monkeypatch.setattr(system, "run", openssl_reports(RSA_2048))
+    secret = tmp_path / "mail.private"
+    fake_pem_header = "-----BEGIN " + " ".join(["PRIVATE", "KEY"]) + "-----"    # built at run time, no key
+    secret.write_text(fake_pem_header + "\nMIIEvQ...\n", encoding="utf-8")
+    with pytest.raises(DkimKeyError, match="PRIVATNI ključ") as excinfo:
+        dkim.read_public_record_file(secret)
+    assert "MIIEvQ" not in str(excinfo.value)                     # content is never echoed
+
+    big = tmp_path / "big.txt"
+    big.write_bytes(b"v" * (dkim.MAX_RECORD_FILE_BYTES + 1))
+    with pytest.raises(DkimKeyError, match="prevelika"):
+        dkim.read_public_record_file(big)
+    with pytest.raises(DkimKeyError, match="nije moguće pročitati"):
+        dkim.read_public_record_file(tmp_path / "missing.txt")

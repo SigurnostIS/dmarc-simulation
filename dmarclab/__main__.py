@@ -164,6 +164,40 @@ def cmd_dkim_export(cfg: LabConfig, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_dkim_configure(cfg: LabConfig, args: argparse.Namespace) -> int:
+    vm = system.require_role(cfg, "sender", "receiver")
+    _require_root("provjera ključa u /etc/dkimkeys i upravljanje servisom opendkim")
+    if vm.role == "sender":
+        dkim.check_sender_key_ready(cfg)
+        print("Ključ je spreman: isti javni ključ objavljen je u DNS-u.")
+
+    change = dkim.plan_opendkim_config(cfg, vm.role)
+    active, enabled = system.service_state(dkim.SERVICE)
+    print(f"Konfiguracija: {change.path} (uloga: {vm.role}, servis opendkim: {active}, {enabled})")
+    if not change.changed and active == "active" and enabled == "enabled":
+        print("Nema promjene: opendkim je već konfiguriran, aktivan i omogućen.")
+        return EXIT_OK
+    if change.changed:
+        print(system.unified_diff(change.old_text, change.new_text, str(change.path)))
+    else:
+        print("Datoteka je već ispravna, ali servis opendkim nije aktivan i omogućen; bit će pokrenut.")
+    dkim.validate_candidate(change)
+    print("opendkim -n: nova konfiguracija je ispravna.")
+
+    if not args.apply:
+        print("Probni prikaz (dry-run): ništa nije promijenjeno. Za primjenu pokrenite ponovno s --apply.")
+        return EXIT_OK
+    if not system.confirm("Primijeniti konfiguraciju i (ponovno) pokrenuti opendkim?"):
+        print("Odustano: ništa nije promijenjeno.")
+        return EXIT_ERROR
+
+    backup = dkim.apply_opendkim_config(change, Path(str(cfg.backup_dir)))
+    print(f"opendkim je konfiguriran, omogućen i sluša na 127.0.0.1:{dkim.MILTER_PORT}.")
+    print(f"Sigurnosna kopija prethodne konfiguracije: {backup}")
+    print("Sljedeći korak: sudo python3 -B -m dmarclab postfix milter --apply")
+    return EXIT_OK
+
+
 def cmd_dkim_publish(cfg: LabConfig, args: argparse.Namespace) -> int:
     system.require_role(cfg, "receiver")
     record = dkim.read_public_record_file(args.file)
@@ -293,6 +327,12 @@ def build_parser() -> argparse.ArgumentParser:
     export.add_argument("--out", type=Path,
                         help="izlazna datoteka (zadano: results/dkim-<selektor>.<domena>.txt)")
     export.set_defaults(func=cmd_dkim_export)
+
+    configure = dkim_commands.add_parser(
+        "configure", help="konfiguriraj i pokreni opendkim za ulogu ovog stroja (sudo; zadano: samo prikaz)")
+    configure.add_argument("--apply", action="store_true",
+                           help="stvarno primijeni izmjenu i pokreni opendkim (potrebna potvrda)")
+    configure.set_defaults(func=cmd_dkim_configure)
 
     dkim_publish = dkim_commands.add_parser(
         "publish", help="objavi javni DKIM ključ u BIND zoni (samo Receiver; zadano: samo prikaz izmjene)")

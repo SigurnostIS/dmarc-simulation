@@ -172,3 +172,58 @@ def test_dkim_export_writes_only_the_public_record(sender_keys, monkeypatch, tmp
 
     assert cli.main(["dkim", "export", "--out", str(tmp_path / "copy.private")]) == cli.EXIT_ERROR
     assert "nije dopušten" in capsys.readouterr().err
+
+
+@pytest.fixture
+def opendkim_vm(monkeypatch):
+    """Run as root on a VM of the chosen role; planning, checks and apply are stand-ins."""
+    state = {"role": "receiver", "changed": True, "service": ("inactive", "disabled"), "applied": [],
+             "key_checked": []}
+
+    def plan(cfg, role):
+        new = "Mode v\n" if state["changed"] else "old\n"
+        return cli.dkim.ConfigChange(Path("/etc/opendkim.conf"), "old\n", new)
+
+    monkeypatch.setattr(system, "require_role", lambda cfg, *roles: cfg.vms[state["role"]])
+    monkeypatch.setattr(cli, "_running_as_root", lambda: True)
+    monkeypatch.setattr(cli.dkim, "check_sender_key_ready", lambda cfg: state["key_checked"].append(True))
+    monkeypatch.setattr(cli.dkim, "plan_opendkim_config", plan)
+    monkeypatch.setattr(system, "service_state", lambda name: state["service"])
+    monkeypatch.setattr(cli.dkim, "validate_candidate", lambda change: None)
+    monkeypatch.setattr(cli.dkim, "apply_opendkim_config",
+                        lambda change, backup_root: state["applied"].append(change) or Path("/backup/opendkim.conf"))
+    monkeypatch.setattr(system, "confirm", lambda question: True)
+    return state
+
+
+def test_dkim_configure_dry_run_shows_the_diff(opendkim_vm, capsys):
+    assert cli.main(["dkim", "configure"]) == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert "+Mode v" in out and "dry-run" in out and opendkim_vm["applied"] == []
+    assert opendkim_vm["key_checked"] == []                       # the Receiver has no key
+
+
+def test_dkim_configure_on_the_sender_checks_the_key_first(opendkim_vm):
+    opendkim_vm["role"] = "sender"
+    assert cli.main(["dkim", "configure", "--apply"]) == cli.EXIT_OK
+    assert opendkim_vm["key_checked"] == [True] and len(opendkim_vm["applied"]) == 1
+
+
+def test_dkim_configure_no_change_only_when_file_and_service_are_ready(opendkim_vm, capsys):
+    opendkim_vm["changed"] = False
+    opendkim_vm["service"] = ("active", "enabled")
+    assert cli.main(["dkim", "configure", "--apply"]) == cli.EXIT_OK
+    assert "Nema promjene" in capsys.readouterr().out and opendkim_vm["applied"] == []
+
+    opendkim_vm["service"] = ("inactive", "disabled")             # right file, service not running
+    assert cli.main(["dkim", "configure", "--apply"]) == cli.EXIT_OK
+    assert "bit će pokrenut" in capsys.readouterr().out and len(opendkim_vm["applied"]) == 1
+
+
+def test_dkim_configure_refuses_on_the_tester(monkeypatch, capsys):
+    def refuse(cfg, *roles):
+        raise LabRestrictionError("samo na jednom od strojeva 'sender', 'receiver'")
+
+    monkeypatch.setattr(system, "require_role", refuse)
+    assert cli.main(["dkim", "configure", "--apply"]) == cli.EXIT_ERROR
+    assert "'sender', 'receiver'" in capsys.readouterr().err

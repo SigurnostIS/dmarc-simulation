@@ -239,7 +239,7 @@ def test_managed_block_supports_hash_comments_for_config_files():
         "# BEGIN dmarclab dkim (managed by dmarclab, do not edit by hand)\nMode v\n# END dmarclab dkim\n"
     )
     assert set_managed_block(edited, "dkim", ["Mode v"], comment="#") == edited      # idempotent
-    # "#" comments do not count as records outside the block; ";" markers are not "#" markers
+    # the commented-out "# Mode sv" outside the block does not count as an existing Mode option
     assert set_managed_block(edited, "dkim", ["Mode s"], "Mode", comment="#").count("\nMode s\n") == 1
     with pytest.raises(ZoneEditError, match="Nepodržani znak komentara"):
         set_managed_block(conf, "dkim", ["Mode v"], comment="//")

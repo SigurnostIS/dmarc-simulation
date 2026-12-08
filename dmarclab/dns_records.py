@@ -340,13 +340,13 @@ def apply_zone_change(
     """
     backup = system.backup_file(change.path, backup_root)
     try:
-        _write_in_place(change.path, change.new_text.encode("utf-8"))
+        system.write_in_place(change.path, change.new_text.encode("utf-8"))
         check_zone(change.domain, change.path)
         _rndc_reload(change.domain)
         _wait_until_served(dns_server, change.domain, change.new_serial, verify_name, verify_value, attempts, delay)
     except (DmarcLabError, OSError) as exc:
         try:
-            _write_in_place(change.path, backup.read_bytes())
+            system.write_in_place(change.path, backup.read_bytes())
             _rndc_reload(change.domain)
         except (DmarcLabError, OSError) as restore_exc:
             raise ZoneEditError(
@@ -355,13 +355,6 @@ def apply_zone_change(
             ) from None
         raise ZoneEditError(f"Izmjena nije uspjela, izvorna zona vraćena je iz {backup}. Razlog: {exc}") from None
     return backup
-
-
-def _write_in_place(path: Path, content: bytes) -> None:
-    with path.open("r+b") as handle:
-        handle.seek(0)
-        handle.write(content)
-        handle.truncate()
 
 
 def _rndc_reload(domain: str) -> None:

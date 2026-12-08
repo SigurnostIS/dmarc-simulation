@@ -125,6 +125,18 @@ def backup_file(source: Path, backup_root: Path, now: datetime | None = None) ->
     return target
 
 
+def write_in_place(path: Path, content: bytes) -> None:
+    """Overwrite an existing file's content without replacing the file itself.
+
+    The file keeps its owner, group and permissions, which services such as
+    BIND or OpenDKIM rely on.
+    """
+    with path.open("r+b") as handle:
+        handle.seek(0)
+        handle.write(content)
+        handle.truncate()
+
+
 def confirm(
     question: str,
     ask: Callable[[str], str] = input,

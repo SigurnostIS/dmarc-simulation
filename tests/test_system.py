@@ -121,3 +121,13 @@ def test_wait_for_port_with_a_real_listener():
         listener.bind(("127.0.0.1", 0))
         listener.listen()
         system.wait_for_port("127.0.0.1", listener.getsockname()[1], attempts=1, delay=0)
+
+
+def test_write_in_place_replaces_content_but_keeps_the_file(tmp_path):
+    target = tmp_path / "opendkim.conf"
+    target.write_bytes(b"a much longer original content\n")
+    inode = target.stat().st_ino
+    system.write_in_place(target, b"short\n")
+    assert target.read_bytes() == b"short\n" and target.stat().st_ino == inode
+    with pytest.raises(FileNotFoundError):
+        system.write_in_place(tmp_path / "missing.conf", b"x")      # never creates a new file

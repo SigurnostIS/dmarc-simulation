@@ -395,3 +395,36 @@ def apply_opendkim_config(change: ConfigChange, backup_root: Path, attempts: int
             f"u prethodno stanje ({active}, {enabled}). Razlog: {exc}"
         ) from None
     return backup
+
+
+def check_sender_key_ready(cfg: LabConfig) -> str:
+    """Refuse to enable signing until the key exists safely AND the same public key is in DNS.
+
+    This keeps the agreed order: nothing is signed before receivers can verify
+    it. Returns the published record.
+    """
+    private, public = key_paths(cfg.dkim_selector)
+    problems = private_key_problems(private)
+    if problems:
+        raise DkimKeyError("Privatni ključ nije spreman (najprije 'dkim keygen'): " + "; ".join(problems))
+    local_record = read_public_record_file(public)
+
+    domain = cfg.vms["sender"].domain
+    name = f"{dns_records.dkim_record_owner(cfg)}.{domain}"
+    result = dns_records.lookup(str(cfg.dns_server), name, "TXT")
+    if result.status is not dns_records.LookupStatus.FOUND:
+        raise DkimKeyError(
+            f"Javni ključ {name} nije objavljen u DNS-u ({result.status.value}: {result.detail}); "
+            "najprije 'dkim export' na Senderu i 'dkim publish' na Receiveru."
+        )
+    published = [value for value in result.values if value.startswith("v=DKIM1")]
+    if not any(_same_record(value, local_record) for value in published):
+        raise DkimKeyError(f"Javni ključ objavljen kao {name} ne odgovara ključu u {public}.")
+    return local_record
+
+
+def _same_record(published: str, local_record: str) -> bool:
+    try:
+        return normalize_public_record(published) == local_record
+    except DkimKeyError:
+        return False

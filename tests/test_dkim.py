@@ -7,6 +7,7 @@ import pytest
 
 from dmarclab import dkim, system
 from dmarclab.config import DEFAULT_CONFIG_PATH, DmarcLabError, load_config
+from dmarclab.dns_records import LookupResult, LookupStatus
 from dmarclab.dkim import DkimKeyError, normalize_public_record, parse_tags, record_from_genkey_txt
 
 # Throwaway 2048-bit PUBLIC key in opendkim-genkey format; its private key was never kept.
@@ -312,3 +313,43 @@ def test_failed_restore_points_to_the_backup(opendkim_host, tmp_path):
     opendkim_host["fail"].update({"systemctl restart", "systemctl stop"})
     with pytest.raises(dkim.OpenDkimConfigError, match="VRAĆANJE NIJE USPJELO.*sigurnosne kopije"):
         dkim.apply_opendkim_config(receiver_change(opendkim_host["conf"]), tmp_path / "backups", 1, 0)
+
+
+# --- Sender readiness: key metadata, public record and DNS are replaced by stand-ins ---
+
+@pytest.fixture
+def sender_key(monkeypatch):
+    state = {"problems": [], "served": dns_records_found(f"v=DKIM1; h=sha256; k=rsa; p={KEY}")}
+    monkeypatch.setattr(system, "run", openssl_reports(RSA_2048))
+    monkeypatch.setattr(dkim, "private_key_problems", lambda path: state["problems"])
+    monkeypatch.setattr(dkim, "read_public_record_file", lambda path: f"v=DKIM1; h=sha256; k=rsa; p={KEY}")
+    monkeypatch.setattr(dkim.dns_records, "lookup", lambda server, name, rtype: state["served"])
+    return state
+
+
+def dns_records_found(*values):
+    return LookupResult("mail._domainkey.tvrtka.test", "TXT", LookupStatus.FOUND, values, "NOERROR")
+
+
+def test_sender_key_is_ready_when_dns_serves_the_same_key(sender_key):
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    assert dkim.check_sender_key_ready(cfg) == f"v=DKIM1; h=sha256; k=rsa; p={KEY}"
+    sender_key["served"] = dns_records_found(f"v=DKIM1; k=rsa; p={KEY}")       # other spelling, same key
+    assert dkim.check_sender_key_ready(cfg)
+
+
+@pytest.mark.parametrize(("problem", "message"), [
+    ("key", "najprije 'dkim keygen'"),
+    ("missing", "nije objavljen u DNS-u"),
+    ("other key", "ne odgovara ključu"),
+])
+def test_signing_is_refused_until_key_and_dns_match(sender_key, problem, message):
+    if problem == "key":
+        sender_key["problems"] = ["/etc/dkimkeys/mail.private ne postoji"]
+    elif problem == "missing":
+        sender_key["served"] = LookupResult("mail._domainkey.tvrtka.test", "TXT", LookupStatus.NOT_FOUND, (),
+                                            "NXDOMAIN")
+    else:
+        sender_key["served"] = dns_records_found(f"v=DKIM1; k=rsa; p={KEY[:-8]}AAAAAAAA")
+    with pytest.raises(DkimKeyError, match=message):
+        dkim.check_sender_key_ready(load_config(DEFAULT_CONFIG_PATH))

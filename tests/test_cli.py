@@ -115,3 +115,44 @@ def test_dkim_publish_apply_verifies_the_full_record_name(dkim_receiver, monkeyp
     assert cli.main(["dkim", "publish", "--file", "x.txt", "--apply"]) == cli.EXIT_OK
     assert calls == [("mail._domainkey.tvrtka.test", DKIM_VALUE)]
     assert "DKIM zapis je objavljen" in capsys.readouterr().out
+
+
+@pytest.fixture
+def sender_keys(monkeypatch, tmp_path):
+    """The confirmed Sender, run with sudo, with a temporary key directory; real key generation fails the test."""
+    state = {"generated": [], "dir": tmp_path}
+    monkeypatch.setattr(system, "require_role", lambda cfg, *roles: cfg.vms[roles[0]])
+    monkeypatch.setattr(cli, "_running_as_root", lambda: True)
+    monkeypatch.setattr(cli.dkim, "key_paths", lambda selector: (tmp_path / f"{selector}.private",
+                                                                 tmp_path / f"{selector}.txt"))
+    monkeypatch.setattr(cli.dkim, "generate_key",
+                        lambda domain, selector: state["generated"].append((domain, selector)))
+    return state
+
+
+def test_dkim_keygen_needs_sudo_even_for_a_dry_run(sender_keys, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_running_as_root", lambda: False)
+    assert cli.main(["dkim", "keygen"]) == cli.EXIT_ERROR
+    assert "sudo" in capsys.readouterr().err and sender_keys["generated"] == []
+
+
+def test_dkim_keygen_dry_run_and_apply(sender_keys, monkeypatch, capsys):
+    assert cli.main(["dkim", "keygen"]) == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert "2048-bitni RSA ključ" in out and "mail.private" in out and "dry-run" in out
+    assert sender_keys["generated"] == []
+
+    monkeypatch.setattr(system, "confirm", lambda question: True)
+    assert cli.main(["dkim", "keygen", "--apply"]) == cli.EXIT_OK
+    assert sender_keys["generated"] == [("tvrtka.test", "mail")]
+
+
+def test_dkim_keygen_never_replaces_an_existing_key(sender_keys, monkeypatch, capsys):
+    (sender_keys["dir"] / "mail.private").write_text("existing\n", encoding="utf-8")
+    monkeypatch.setattr(cli.dkim, "private_key_problems", lambda path: [])
+    assert cli.main(["dkim", "keygen", "--apply"]) == cli.EXIT_OK
+    assert "Nema promjene" in capsys.readouterr().out and sender_keys["generated"] == []
+
+    monkeypatch.setattr(cli.dkim, "private_key_problems", lambda path: ["mora imati dozvole 600"])
+    assert cli.main(["dkim", "keygen", "--apply"]) == cli.EXIT_ERROR
+    assert "UPOZORENJE: mora imati dozvole 600" in capsys.readouterr().out

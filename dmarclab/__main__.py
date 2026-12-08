@@ -112,6 +112,36 @@ def cmd_spf_publish(cfg: LabConfig, args: argparse.Namespace) -> int:
     return _publish_zone_change(cfg, args, change, "SPF", change.domain, record)
 
 
+def cmd_dkim_keygen(cfg: LabConfig, args: argparse.Namespace) -> int:
+    sender = system.require_role(cfg, "sender")
+    _require_root("/etc/dkimkeys je dostupan samo korisniku root")
+    assert sender.domain is not None
+    private, public = dkim.key_paths(cfg.dkim_selector)
+
+    if private.exists() or public.exists():
+        problems = dkim.private_key_problems(private)
+        print(f"Nema promjene: DKIM ključ za selektor '{cfg.dkim_selector}' već postoji ({private}).")
+        for problem in problems:
+            print(f"  UPOZORENJE: {problem}")
+        return EXIT_ERROR if problems else EXIT_OK
+
+    print(f"Bit će stvoren {dkim.KEY_BITS}-bitni RSA ključ (sha256) za domenu {sender.domain}, "
+          f"selektor '{cfg.dkim_selector}':")
+    print(f"  {private}  (privatni ključ, {dkim.KEY_OWNER}:{dkim.KEY_OWNER}, 600 – ostaje na Senderu)")
+    print(f"  {public}  (javni zapis, 644)")
+    if not args.apply:
+        print("Probni prikaz (dry-run): ništa nije promijenjeno. Za stvaranje ključa pokrenite ponovno s --apply.")
+        return EXIT_OK
+    if not system.confirm("Stvoriti novi DKIM ključ?"):
+        print("Odustano: ništa nije promijenjeno.")
+        return EXIT_ERROR
+
+    dkim.generate_key(sender.domain, cfg.dkim_selector)
+    print("DKIM ključ je stvoren. Privatni ključ nije ispisan niti kopiran.")
+    print("Sljedeći korak: sudo python3 -B -m dmarclab dkim export")
+    return EXIT_OK
+
+
 def cmd_dkim_publish(cfg: LabConfig, args: argparse.Namespace) -> int:
     system.require_role(cfg, "receiver")
     record = dkim.read_public_record_file(args.file)
@@ -143,8 +173,7 @@ def _publish_zone_change(
     if not args.apply:
         print("Probni prikaz (dry-run): ništa nije promijenjeno. Za primjenu pokrenite ponovno s --apply.")
         return EXIT_OK
-    if not _running_as_root():
-        raise DmarcLabError("Za --apply naredbu je potrebno pokrenuti sa sudo (pisanje zone i rndc reload).")
+    _require_root("pisanje zone i rndc reload")
     if not system.confirm("Primijeniti ovu izmjenu zone?"):
         print("Odustano: ništa nije promijenjeno.")
         return EXIT_ERROR
@@ -155,6 +184,11 @@ def _publish_zone_change(
     print(f"{label} zapis je objavljen. Novi serijski broj: {change.new_serial}.")
     print(f"Sigurnosna kopija prethodne zone: {backup}")
     return EXIT_OK
+
+
+def _require_root(reason: str) -> None:
+    if not _running_as_root():
+        raise DmarcLabError(f"Ovu naredbu potrebno je pokrenuti sa sudo ({reason}).")
 
 
 def _running_as_root() -> bool:
@@ -227,6 +261,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     dkim_parser = commands.add_parser("dkim", help="DKIM ključ i OpenDKIM (Sender potpisuje, Receiver provjerava)")
     dkim_commands = dkim_parser.add_subparsers(dest="dkim_command", required=True, metavar="naredba")
+    keygen = dkim_commands.add_parser(
+        "keygen", help="stvori 2048-bitni DKIM ključ (samo Sender, sudo; zadano: samo prikaz)")
+    keygen.add_argument("--apply", action="store_true", help="stvarno stvori ključ (potrebna potvrda)")
+    keygen.set_defaults(func=cmd_dkim_keygen)
+
     dkim_publish = dkim_commands.add_parser(
         "publish", help="objavi javni DKIM ključ u BIND zoni (samo Receiver; zadano: samo prikaz izmjene)")
     dkim_publish.add_argument("--file", type=Path, required=True,

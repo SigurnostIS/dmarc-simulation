@@ -172,17 +172,26 @@ def cmd_dkim_configure(cfg: LabConfig, args: argparse.Namespace) -> int:
         print("Ključ je spreman: isti javni ključ objavljen je u DNS-u.")
 
     change = dkim.plan_opendkim_config(cfg, vm.role)
+    unbound = dkim.plan_unbound_config()
     active, enabled = system.service_state(dkim.SERVICE)
-    print(f"Konfiguracija: {change.path} (uloga: {vm.role}, servis opendkim: {active}, {enabled})")
-    if not change.changed and active == "active" and enabled == "enabled":
+    print(f"Konfiguracija: {change.path} i {unbound.path} (uloga: {vm.role}, servis opendkim: {active}, {enabled})")
+    if not change.changed and not unbound.changed and active == "active" and enabled == "enabled":
+        lookup = dkim.run_key_lookup(cfg, vm.role, change.path)
+        print(f"opendkim-testkey: {lookup}")
         print("Nema promjene: opendkim je već konfiguriran, aktivan i omogućen.")
         return EXIT_OK
     if change.changed:
         print(system.unified_diff(change.old_text, change.new_text, str(change.path)))
-    else:
-        print("Datoteka je već ispravna, ali servis opendkim nije aktivan i omogućen; bit će pokrenut.")
-    dkim.validate_candidate(change)
+    if unbound.changed:
+        if not unbound.exists:
+            print(f"Datoteka {unbound.path} ne postoji i bit će stvorena (root:root, 644):")
+        print(system.unified_diff(unbound.old_text, unbound.new_text, str(unbound.path)))
+    if not change.changed and not unbound.changed:
+        print("Datoteke su već ispravne, ali servis opendkim nije aktivan i omogućen; bit će pokrenut.")
+    dkim.validate_candidate(change, unbound)
     print("opendkim -n: nova konfiguracija je ispravna.")
+    lookup = dkim.check_candidate_key_lookup(cfg, vm.role, change, unbound)
+    print(f"opendkim-testkey (nova konfiguracija): {lookup}")
 
     if not args.apply:
         print("Probni prikaz (dry-run): ništa nije promijenjeno. Za primjenu pokrenite ponovno s --apply.")
@@ -191,9 +200,17 @@ def cmd_dkim_configure(cfg: LabConfig, args: argparse.Namespace) -> int:
         print("Odustano: ništa nije promijenjeno.")
         return EXIT_ERROR
 
-    backup = dkim.apply_opendkim_config(change, Path(str(cfg.backup_dir)))
-    print(f"opendkim je konfiguriran, omogućen i sluša na 127.0.0.1:{dkim.MILTER_PORT}.")
+    backup = dkim.apply_opendkim_config(
+        change, Path(str(cfg.backup_dir)), unbound=unbound,
+        verify=lambda: dkim.run_key_lookup(cfg, vm.role, change.path),
+    )
+    print(f"opendkim je konfiguriran, omogućen i sluša na 127.0.0.1:{dkim.MILTER_PORT}; "
+          "opendkim-testkey vidi ključ.")
     print(f"Sigurnosna kopija prethodne konfiguracije: {backup}")
+    if not unbound.exists:
+        print(f"Stvorena je nova datoteka {unbound.path} (prije nije postojala, nema sigurnosne kopije).")
+    elif unbound.changed:
+        print(f"Sigurnosna kopija datoteke {unbound.path}: {backup.parent / unbound.path.name}")
     print("Sljedeći korak: sudo python3 -B -m dmarclab postfix milter --apply")
     return EXIT_OK
 

@@ -1,3 +1,4 @@
+import errno
 import os
 import stat
 import sys
@@ -154,6 +155,103 @@ def test_create_file_sets_the_mode_regardless_of_umask(tmp_path):
     finally:
         os.umask(old_umask)
     assert stat.S_IMODE(target.stat().st_mode) == 0o644
+
+
+def test_create_file_sets_the_mode_on_the_open_descriptor(tmp_path, monkeypatch):
+    calls = []
+    real_fchmod = os.fchmod
+    monkeypatch.setattr(system.os, "fchmod", lambda fd, mode: calls.append(mode) or real_fchmod(fd, mode))
+    monkeypatch.setattr(system.os, "chmod", lambda *args: pytest.fail("chmod by name must not be used"))
+    system.create_file(tmp_path / "opendkim-unbound.conf", b"server:\n", mode=0o644)
+    assert calls == [0o644]
+
+
+class FailingHandle:
+    """Stands in for the file object of create_file(): writing raises `error`."""
+
+    def __init__(self, handle, error):
+        self.handle, self.error = handle, error
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self.handle.close()
+
+    def fileno(self):
+        return self.handle.fileno()
+
+    def write(self, data):
+        raise self.error
+
+
+def fail_writing(monkeypatch, error):
+    real_fdopen = os.fdopen
+    monkeypatch.setattr(system.os, "fdopen", lambda fd, mode: FailingHandle(real_fdopen(fd, mode), error))
+
+
+def disk_full():
+    return OSError(errno.ENOSPC, "No space left on device")
+
+
+def test_create_file_removes_the_file_when_writing_fails(tmp_path, monkeypatch):
+    target = tmp_path / "opendkim-unbound.conf"
+    error = disk_full()
+    fail_writing(monkeypatch, error)
+    with pytest.raises(OSError) as raised:
+        system.create_file(target, b"server:\n")
+    assert raised.value is error and not target.exists()
+
+
+def test_create_file_cleans_up_after_ctrl_c_without_hiding_it(tmp_path, monkeypatch):
+    target = tmp_path / "opendkim-unbound.conf"
+    fail_writing(monkeypatch, KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt):
+        system.create_file(target, b"server:\n")
+    assert not target.exists()
+
+
+def test_create_file_closes_the_descriptor_when_fdopen_fails(tmp_path, monkeypatch):
+    target = tmp_path / "opendkim-unbound.conf"
+    opened = []
+    real_open = os.open
+    monkeypatch.setattr(system.os, "open", lambda *args: opened.append(real_open(*args)) or opened[-1])
+    monkeypatch.setattr(system.os, "fdopen", lambda fd, mode: (_ for _ in ()).throw(OSError("fdopen failed")))
+    with pytest.raises(OSError, match="fdopen failed"):
+        system.create_file(target, b"server:\n")
+    assert not target.exists()
+    with pytest.raises(OSError):                                     # already closed
+        os.fstat(opened[0])
+
+
+def test_create_file_keeps_the_original_error_when_cleanup_fails(tmp_path, monkeypatch):
+    target = tmp_path / "opendkim-unbound.conf"
+    error = disk_full()
+    fail_writing(monkeypatch, error)
+    real_unlink = type(target).unlink
+
+    def refuse_unlink(path, *args, **kwargs):
+        if path == target:
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(type(target), "unlink", refuse_unlink)
+    with pytest.raises(DmarcLabError) as raised:
+        system.create_file(target, b"server:\n")
+    message = str(raised.value)
+    assert "No space left on device" in message                     # the original error comes first
+    assert f"{target} nije uklonjena" in message and "uklonite je ručno" in message
+    assert raised.value.__cause__ is error and target.exists()
+
+
+def test_create_file_adds_a_note_to_ctrl_c_when_cleanup_fails(tmp_path, monkeypatch):
+    target = tmp_path / "opendkim-unbound.conf"
+    fail_writing(monkeypatch, KeyboardInterrupt())
+    monkeypatch.setattr(type(target), "unlink", lambda path, *args, **kwargs: (_ for _ in ()).throw(
+        PermissionError(errno.EACCES, "Permission denied")))
+    with pytest.raises(KeyboardInterrupt) as raised:
+        system.create_file(target, b"server:\n")
+    assert any("uklonite je ručno" in note for note in raised.value.__notes__)
 
 
 def test_remove_created_file_removes_only_the_file_it_created(tmp_path):

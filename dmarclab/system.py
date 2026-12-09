@@ -152,19 +152,44 @@ def create_file(path: Path, content: bytes, mode: int = 0o644) -> CreatedFile:
     """Create a NEW file with `content` and `mode`; an existing file is never touched.
 
     O_EXCL makes the creation fail if anything (also a symlink) already has
-    this name. The returned record lets remove_created_file() undo exactly
-    this creation and nothing else.
+    this name. The mode is set on the open descriptor, so it applies to the
+    file this call created, whatever the umask. If anything fails, the
+    partly written file is removed and the original error is raised; if even
+    the removal fails, the error says so and keeps the original as its cause.
+    The returned record lets remove_created_file() undo exactly this
+    creation and nothing else.
     """
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
     try:
-        with os.fdopen(fd, "wb") as handle:
+        try:
+            handle = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)                          # fdopen did not take the descriptor over
+            raise
+        with handle:
+            os.fchmod(handle.fileno(), mode)      # before the content is written
             handle.write(content)
-        os.chmod(path, mode)                      # the umask must not decide who can read it
-    except OSError:
-        path.unlink()                             # we created it a moment ago with O_EXCL
-        raise
-    info = path.lstat()
+            handle.flush()
+            info = os.fstat(handle.fileno())      # identity of the file we opened, not of the name
+    except BaseException as exc:
+        cleanup_error = _remove_partial_file(path)
+        if cleanup_error is None:
+            raise
+        message = f"Djelomično stvorena datoteka {path} nije uklonjena ({cleanup_error}); uklonite je ručno."
+        if not isinstance(exc, Exception):        # Ctrl+C and the like are never turned into errors
+            exc.add_note(message)
+            raise
+        raise DmarcLabError(f"Datoteku {path} nije moguće stvoriti ({exc}). {message}") from exc
     return CreatedFile(path, info.st_dev, info.st_ino, content)
+
+
+def _remove_partial_file(path: Path) -> OSError | None:
+    """Remove a file create_file() made a moment ago (O_EXCL); return the error if that fails."""
+    try:
+        path.unlink()
+    except OSError as exc:
+        return exc
+    return None
 
 
 def remove_created_file(created: CreatedFile) -> None:

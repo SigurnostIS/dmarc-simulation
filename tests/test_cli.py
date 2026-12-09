@@ -431,3 +431,84 @@ def test_dkim_configure_stops_when_opendkim_cannot_see_the_key(opendkim_vm, monk
     monkeypatch.setattr(cli.dkim, "check_candidate_key_lookup", not_found)
     assert cli.main(["dkim", "configure", "--apply"]) == cli.EXIT_ERROR
     assert "opendkim-testkey nije uspio" in capsys.readouterr().err and opendkim_vm["applied"] == []
+
+
+@pytest.fixture
+def opendmarc_vm(monkeypatch):
+    """The confirmed Receiver, as root; unit check, planning, validation and apply are stand-ins."""
+    state = {"changed": True, "service": ("inactive", "disabled"), "listening": False, "calls": []}
+
+    def plan(cfg):
+        state["calls"].append("plan")
+        new = "Socket inet:8893@127.0.0.1\n" if state["changed"] else "Socket local:x\n"
+        return cli.dkim.ConfigChange(Path("/etc/opendmarc.conf"), "Socket local:x\n", new)
+
+    monkeypatch.setattr(system, "require_role", lambda cfg, *roles: cfg.vms[roles[0]])
+    monkeypatch.setattr(cli, "_running_as_root", lambda: True)
+    monkeypatch.setattr(cli.dmarc, "check_unit", lambda: state["calls"].append("unit"))
+    monkeypatch.setattr(cli.dmarc, "plan_opendmarc_config", plan)
+    monkeypatch.setattr(system, "service_state", lambda name: state["service"])
+    monkeypatch.setattr(system, "port_open", lambda ip, port, timeout=3: state["listening"])
+    monkeypatch.setattr(cli.dmarc, "validate_candidate", lambda change: state["calls"].append("validate"))
+    monkeypatch.setattr(cli.dmarc, "apply_opendmarc_config",
+                        lambda change, root: state["calls"].append("apply") or Path("/b/opendmarc.conf"))
+    monkeypatch.setattr(system, "confirm", lambda question: True)
+    monkeypatch.setattr(cli.postfix, "plan_milter_change", lambda *a: pytest.fail("Postfix is R3"))
+    return state
+
+
+def test_dmarc_configure_dry_run_checks_everything_and_changes_nothing(opendmarc_vm, capsys):
+    assert cli.main(["dmarc", "configure"]) == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert "+Socket inet:8893@127.0.0.1" in out and "opendmarc -n" in out and "dry-run" in out
+    assert opendmarc_vm["calls"] == ["unit", "plan", "validate"]
+
+
+def test_dmarc_configure_apply_after_confirmation(opendmarc_vm, capsys):
+    assert cli.main(["dmarc", "configure", "--apply"]) == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert opendmarc_vm["calls"] == ["unit", "plan", "validate", "apply"]
+    assert "sluša na 127.0.0.1:8893" in out and "postfix milter --apply" in out
+
+
+def test_dmarc_configure_needs_sudo_even_for_a_dry_run(opendmarc_vm, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_running_as_root", lambda: False)
+    assert cli.main(["dmarc", "configure"]) == cli.EXIT_ERROR
+    assert "sudo" in capsys.readouterr().err and opendmarc_vm["calls"] == []
+
+
+def test_dmarc_configure_stops_when_not_confirmed(opendmarc_vm, monkeypatch, capsys):
+    monkeypatch.setattr(system, "confirm", lambda question: False)
+    assert cli.main(["dmarc", "configure", "--apply"]) == cli.EXIT_ERROR
+    assert "Odustano" in capsys.readouterr().out and "apply" not in opendmarc_vm["calls"]
+
+
+def test_dmarc_configure_no_change_only_when_running_and_listening(opendmarc_vm, capsys):
+    opendmarc_vm["changed"] = False
+    opendmarc_vm["service"] = ("active", "enabled")
+    opendmarc_vm["listening"] = True
+    assert cli.main(["dmarc", "configure", "--apply"]) == cli.EXIT_OK
+    assert "Nema promjene" in capsys.readouterr().out and opendmarc_vm["calls"] == ["unit", "plan"]
+
+    opendmarc_vm["listening"] = False                              # right file, port 8893 closed
+    assert cli.main(["dmarc", "configure", "--apply"]) == cli.EXIT_OK
+    assert "bit će pokrenut" in capsys.readouterr().out and opendmarc_vm["calls"][-1] == "apply"
+
+
+def test_dmarc_configure_stops_on_an_overriding_unit_before_planning(opendmarc_vm, monkeypatch, capsys):
+    def overridden():
+        raise cli.dmarc.OpenDmarcConfigError("jedinica opendmarc ima drop-in datoteke")
+
+    monkeypatch.setattr(cli.dmarc, "check_unit", overridden)
+    assert cli.main(["dmarc", "configure", "--apply"]) == cli.EXIT_ERROR
+    assert "drop-in" in capsys.readouterr().err and opendmarc_vm["calls"] == []
+
+
+def test_dmarc_configure_refuses_outside_the_receiver(monkeypatch, capsys):
+    def refuse(cfg, *roles):
+        raise LabRestrictionError("samo na stroju 'receiver'")
+
+    monkeypatch.setattr(system, "require_role", refuse)
+    monkeypatch.setattr(cli.dmarc, "check_unit", lambda: pytest.fail("must not run"))
+    assert cli.main(["dmarc", "configure"]) == cli.EXIT_ERROR
+    assert "receiver" in capsys.readouterr().err

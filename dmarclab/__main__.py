@@ -10,7 +10,7 @@ import sys
 from email.message import Message
 from pathlib import Path
 
-from . import auth_results, dkim, dns_records, mail, postfix, system
+from . import auth_results, dkim, dmarc, dns_records, mail, postfix, system
 from .config import DEFAULT_CONFIG_PATH, DmarcLabError, LabConfig, load_config
 
 PASSWORD_ENV = "DMARCLAB_PASSWORD"
@@ -262,6 +262,43 @@ def cmd_dmarc_publish(cfg: LabConfig, args: argparse.Namespace) -> int:
     return _publish_zone_change(cfg, args, change, "DMARC", name, record)
 
 
+def cmd_dmarc_configure(cfg: LabConfig, args: argparse.Namespace) -> int:
+    system.require_role(cfg, "receiver")
+    _require_root(f"provjera {dmarc.HISTORY_DIR} i upravljanje servisom {dmarc.SERVICE}")
+    dmarc.check_unit()
+    print(f"systemd jedinica {dmarc.SERVICE}: bez nadjačavanja (ExecStart bez -p/-c/-P, bez drop-in datoteka, "
+          f"PIDFile {dmarc.SYSTEMD_PID_FILE}).")
+    change = dmarc.plan_opendmarc_config(cfg)
+    print(f"Mapa {dmarc.HISTORY_DIR}: vlasnik {dmarc.USER}, dozvole ispravne.")
+    active, enabled = system.service_state(dmarc.SERVICE)
+    listening = system.port_open("127.0.0.1", dmarc.MILTER_PORT)
+    print(f"Konfiguracija: {change.path} (servis {dmarc.SERVICE}: {active}, {enabled}; "
+          f"127.0.0.1:{dmarc.MILTER_PORT} {'sluša' if listening else 'ne sluša'})")
+    if not change.changed and active == "active" and enabled == "enabled" and listening:
+        print(f"Nema promjene: {dmarc.SERVICE} je već konfiguriran, aktivan, omogućen i sluša.")
+        return EXIT_OK
+    if change.changed:
+        print(system.unified_diff(change.old_text, change.new_text, str(change.path)))
+    else:
+        print(f"Datoteka je već ispravna, ali {dmarc.SERVICE} nije aktivan, omogućen i dostupan; bit će pokrenut.")
+    dmarc.validate_candidate(change)
+    print("opendmarc -n: nova konfiguracija je ispravna.")
+    print("Postfix se ovdje ne mijenja: dok se ne pokrene 'postfix milter', pošta ne prolazi kroz OpenDMARC.")
+
+    if not args.apply:
+        print("Probni prikaz (dry-run): ništa nije promijenjeno. Za primjenu pokrenite ponovno s --apply.")
+        return EXIT_OK
+    if not system.confirm(f"Primijeniti konfiguraciju i (ponovno) pokrenuti {dmarc.SERVICE}?"):
+        print("Odustano: ništa nije promijenjeno.")
+        return EXIT_ERROR
+
+    backup = dmarc.apply_opendmarc_config(change, Path(str(cfg.backup_dir)))
+    print(f"{dmarc.SERVICE} je konfiguriran, omogućen i sluša na 127.0.0.1:{dmarc.MILTER_PORT}.")
+    print(f"Sigurnosna kopija prethodne konfiguracije: {backup}")
+    print("Sljedeći korak: sudo python3 -B -m dmarclab postfix milter --apply")
+    return EXIT_OK
+
+
 def _publish_zone_change(
     cfg: LabConfig,
     args: argparse.Namespace,
@@ -398,7 +435,7 @@ def build_parser() -> argparse.ArgumentParser:
                               help="stvarno primijeni izmjenu (potrebni sudo i potvrda)")
     dkim_publish.set_defaults(func=cmd_dkim_publish)
 
-    dmarc_parser = commands.add_parser("dmarc", help="DMARC zapis domene pošiljatelja (samo na Receiveru)")
+    dmarc_parser = commands.add_parser("dmarc", help="DMARC zapis i OpenDMARC (samo na Receiveru)")
     dmarc_commands = dmarc_parser.add_subparsers(dest="dmarc_command", required=True, metavar="naredba")
     dmarc_publish = dmarc_commands.add_parser(
         "publish", help="objavi ili promijeni DMARC zapis u BIND zoni (zadano: samo prikaz izmjene)")
@@ -409,6 +446,12 @@ def build_parser() -> argparse.ArgumentParser:
     dmarc_publish.add_argument("--apply", action="store_true",
                                help="stvarno primijeni izmjenu (potrebni sudo i potvrda)")
     dmarc_publish.set_defaults(func=cmd_dmarc_publish)
+
+    dmarc_configure = dmarc_commands.add_parser(
+        "configure", help="konfiguriraj i pokreni OpenDMARC (samo Receiver; zadano: samo prikaz izmjene)")
+    dmarc_configure.add_argument("--apply", action="store_true",
+                                 help="stvarno primijeni izmjenu i pokreni opendmarc (potrebni sudo i potvrda)")
+    dmarc_configure.set_defaults(func=cmd_dmarc_configure)
 
     postfix_parser = commands.add_parser("postfix", help="povezivanje Postfixa s milterima (Sender i Receiver)")
     postfix_commands = postfix_parser.add_subparsers(dest="postfix_command", required=True, metavar="naredba")

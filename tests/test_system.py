@@ -1,3 +1,6 @@
+import os
+import stat
+import sys
 from datetime import datetime, timezone
 
 import pytest
@@ -131,6 +134,48 @@ def test_write_in_place_replaces_content_but_keeps_the_file(tmp_path):
     assert target.read_bytes() == b"short\n" and target.stat().st_ino == inode
     with pytest.raises(FileNotFoundError):
         system.write_in_place(tmp_path / "missing.conf", b"x")      # never creates a new file
+
+
+def test_create_file_never_touches_an_existing_file(tmp_path):
+    target = tmp_path / "opendkim-unbound.conf"
+    created = system.create_file(target, b"server:\n")
+    assert target.read_bytes() == b"server:\n" and created.inode == target.lstat().st_ino
+    with pytest.raises(FileExistsError):
+        system.create_file(target, b"other\n")
+    assert target.read_bytes() == b"server:\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+def test_create_file_sets_the_mode_regardless_of_umask(tmp_path):
+    old_umask = os.umask(0o077)
+    try:
+        target = tmp_path / "opendkim-unbound.conf"
+        system.create_file(target, b"server:\n", mode=0o644)
+    finally:
+        os.umask(old_umask)
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644
+
+
+def test_remove_created_file_removes_only_the_file_it_created(tmp_path):
+    target = tmp_path / "opendkim-unbound.conf"
+    created = system.create_file(target, b"server:\n")
+    system.remove_created_file(created)
+    assert not target.exists()
+    system.remove_created_file(created)                             # already gone: nothing to do
+
+
+@pytest.mark.parametrize("change", ["edited", "replaced"])
+def test_remove_created_file_refuses_a_file_changed_since(tmp_path, change):
+    target = tmp_path / "opendkim-unbound.conf"
+    created = system.create_file(target, b"server:\n")
+    if change == "edited":
+        target.write_bytes(b"someone else's content\n")
+    else:
+        (tmp_path / "other").write_bytes(b"server:\n")              # exists alongside: another inode
+        (tmp_path / "other").replace(target)                        # same content, another file
+    with pytest.raises(DmarcLabError, match="nije uklonjena"):
+        system.remove_created_file(created)
+    assert target.exists()
 
 
 @pytest.mark.parametrize(("expected_active", "listening", "level"), [

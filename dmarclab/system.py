@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import difflib
 import logging
+import os
 import shutil
 import socket
 import subprocess
@@ -135,6 +136,51 @@ def write_in_place(path: Path, content: bytes) -> None:
         handle.seek(0)
         handle.write(content)
         handle.truncate()
+
+
+@dataclass(frozen=True)
+class CreatedFile:
+    """Proof that this run created `path`: its identity and content right after creation."""
+
+    path: Path
+    device: int
+    inode: int
+    content: bytes
+
+
+def create_file(path: Path, content: bytes, mode: int = 0o644) -> CreatedFile:
+    """Create a NEW file with `content` and `mode`; an existing file is never touched.
+
+    O_EXCL makes the creation fail if anything (also a symlink) already has
+    this name. The returned record lets remove_created_file() undo exactly
+    this creation and nothing else.
+    """
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(content)
+        os.chmod(path, mode)                      # the umask must not decide who can read it
+    except OSError:
+        path.unlink()                             # we created it a moment ago with O_EXCL
+        raise
+    info = path.lstat()
+    return CreatedFile(path, info.st_dev, info.st_ino, content)
+
+
+def remove_created_file(created: CreatedFile) -> None:
+    """Remove a file made by create_file(), but only if it is still that same file.
+
+    A file that was replaced (other inode) or edited since (other content)
+    is not ours to delete, so it is refused instead.
+    """
+    try:
+        info = created.path.lstat()
+    except FileNotFoundError:
+        return
+    same_file = (info.st_dev, info.st_ino) == (created.device, created.inode)
+    if not same_file or created.path.read_bytes() != created.content:
+        raise DmarcLabError(f"{created.path} više nije datoteka koju je stvorio ovaj postupak; nije uklonjena.")
+    created.path.unlink()
 
 
 def confirm(

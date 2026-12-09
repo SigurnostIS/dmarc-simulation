@@ -313,18 +313,43 @@ Receiver dodatno dobiva `AuthservID mail.primatelj.test`, pa naredba
 - `opendkim.conf`: opcije koje već postoje (`Socket`) mijenjaju se na
   mjestu, `TrustAnchorFile` se zakomentira uz napomenu, a nove opcije
   dodaju se u blok `# BEGIN dmarclab dkim` / `# END dmarclab dkim`. Opcija
-  koja je postavljena više puta odbija se. Ručno upisan
-  `ResolverConfiguration` (na kraju bloka) prihvaća se bez izmjene.
+  koja je postavljena više puta odbija se. Blok se uvijek ispisuje istim
+  redom, s `ResolverConfiguration` kao zadnjim retkom. Zato ručno upisan
+  redak `ResolverConfiguration /etc/opendkim-unbound.conf` na kraju bloka
+  ne daje razliku; na drugom mjestu u bloku razlika samo premješta redak,
+  što je bezopasno. Ista opcija izvan bloka mijenja se na mjestu.
 - `/etc/opendkim-unbound.conf`: ako ne postoji, stvara se (`root:root`, 644,
   nikad preko postojeće datoteke). Ručno upisan
   `local-zone: "test." nodefault` u odjeljku `server:` prihvaća se bez
   izmjene; inače se postavka dodaje u blok `# BEGIN dmarclab dkim`. Drugi tip
   zone `test.`, postavka u drugom odjeljku ili udvostručena postavka odbijaju
   se uz poruku da se datoteka uredi ručno.
+- Odbija se i `local-zone: "test." transparent`, iako bi vjerojatno također
+  pustio upite prema BIND-u: u laboratoriju je provjeren samo `nodefault`,
+  a `transparent` ima drugačije značenje (lokalni podaci, ako ih netko doda,
+  imaju prednost pred BIND-om). Alat zato prihvaća samo jednu, provjerenu
+  postavku.
+- Postojeća Unbound datoteka određuje kako OpenDKIM traži ključeve, pa mora
+  biti obična datoteka (ne simbolička veza) u vlasništvu korisnika root, u
+  koju ne smiju pisati grupa ni ostali, a korisnik `opendkim` mora je moći
+  čitati (čitljiva svima ili primarnoj grupi korisnika `opendkim`). Inače
+  `dkim configure` odbija rad, i u probnom prikazu i kad inače ne bi bilo
+  promjene, te ispisuje što ne valja i naredbu za ručni popravak, npr.
+  `sudo chown root:root /etc/opendkim-unbound.conf && sudo chmod 644 /etc/opendkim-unbound.conf`.
+  Alat takvu datoteku nikad ne mijenja sam. Gleda samo vlasnika i dozvole,
+  ne sadržaj.
 - Prije upisa OpenDKIM sam provjerava novu konfiguraciju: `opendkim -n` i
   `opendkim-testkey -x` nad privremenim kopijama obje datoteke. Privremena
   mapa ima dozvole 755, a datoteke 644, jer OpenDKIM može prijeći na
-  korisnika `opendkim` (`UserID`). U kopijama nema tajni, samo putanja ključa.
+  korisnika `opendkim` (`UserID`). Obje provjere koriste istu pomoćnu
+  funkciju, pa se dozvole ne mogu razići. U kopijama nema tajni, samo
+  putanja ključa.
+- `opendkim-testkey` pokreće se kao root. Uspjeh dokazuje da OpenDKIM-ov
+  razrješivač s tom konfiguracijom vidi ključ, ali ne i da sam servis
+  (nakon prelaska na korisnika `opendkim`) radi ispravno. **Konačni dokaz je
+  stvarna poruka:** zaglavlje `Authentication-Results` koje upisuje Receiver
+  mora sadržavati `dkim=pass … header.d=tvrtka.test` (korak 7 provjere u
+  laboratoriju).
 - `main.cf` se ne uređuje kao tekst: nova datoteka nastaje naredbom
   `postconf -e` nad privremenom kopijom, prikazuje se kao diff i tek se tada
   zapisuje. Postojeći tuđi milteri nikad se ne zamjenjuju.
@@ -390,14 +415,20 @@ upravljaju servisom.
   upis ili stvaranje Unbound datoteke → upis `opendkim.conf` → `opendkim -n`
   → `systemctl enable` i `restart opendkim` → čekanje da OpenDKIM sluša na
   `127.0.0.1:8891` → `opendkim-testkey -x /etc/opendkim.conf`. Pri bilo kojoj
-  grešci vraćaju se izvorne datoteke i prethodno stanje servisa (u
-  laboratoriju: zaustavljen i onemogućen).
+  grešci vraćaju se izvorne datoteke i stanje servisa zabilježeno prije
+  izmjene: servis koji je bio aktivan ponovno se pokreće sa starom
+  konfiguracijom, a zaustavljeni se zaustavlja (isto vrijedi za
+  omogućen/onemogućen). Prije faze 3 `opendkim` je bio zaustavljen i
+  onemogućen; od laboratorijske provjere faze 3 aktivan je i omogućen na
+  Senderu i Receiveru.
 - Unbound datoteku koju je stvorio upravo taj postupak vraćanje briše, ali
   samo ako je to još ista datoteka (isti inode i nepromijenjen sadržaj).
   Datoteka koja je postojala prije, ili koju je netko u međuvremenu
   promijenio, nikad se ne briše; u drugom slučaju javlja se
   „VRAĆANJE NIJE USPJELO“. Svi koraci vraćanja pokušavaju se i kad jedan ne
-  uspije.
+  uspije, a poruka iza „Ručno:“ navodi samo ono što je stvarno ostalo:
+  datoteku koju treba vratiti iz sigurnosne kopije, novostvorenu datoteku
+  koju treba pregledati (za nju kopije nema) ili stanje servisa.
 - `postfix milter --apply`: sigurnosna kopija `main.cf` → upis →
   `postfix check` → `postfix reload` → provjera vrijednosti s `postconf`. Pri
   grešci se vraća izvorni `main.cf` i ponovno se učitava Postfix.
@@ -409,6 +440,25 @@ upravljaju servisom.
   sudo cp <sigurnosna kopija> /etc/opendkim-unbound.conf && sudo systemctl restart opendkim
   sudo cp <sigurnosna kopija> /etc/postfix/main.cf && sudo postfix reload
   ```
+
+### Poznata ograničenja
+
+- **Prekid (Ctrl+C) tijekom `--apply`** ne pokreće vraćanje. Novostvorena
+  Unbound datoteka koja se upravo upisuje uklanja se, ali već upisane
+  datoteke i stanje servisa ostaju kakvi jesu. Tada treba postupiti kao kod
+  „VRAĆANJE NIJE USPJELO“: vratiti datoteke iz sigurnosne kopije (najnovija
+  mapa u `/home/vboxuser/DMARC_projekt/backups/`; putanja se pri prekidu ne
+  ispisuje) i provjeriti `systemctl status opendkim`. Najdulje se čeka na
+  `systemctl` (do 60 s), `opendkim-testkey` (do 30 s) i milter (do oko 20 s).
+- **Promjena datoteke dok alat čeka potvrdu.** Nova konfiguracija izračunava
+  se prije pitanja „Primijeniti konfiguraciju i (ponovno) pokrenuti
+  opendkim?“. Ako netko u međuvremenu ručno promijeni
+  `opendkim.conf` ili Unbound datoteku, upisuje se plan izračunat iz stare
+  verzije. Sigurnosna kopija nastaje tek pri primjeni, pa sadrži tu noviju
+  verziju i ništa se ne gubi, ali je izmjenu tada potrebno ponoviti.
+  Datoteke ne treba uređivati dok alat čeka potvrdu. Ako se Unbound
+  datoteka u međuvremenu pojavi, stvaranje se odbija, ta se datoteka ne dira,
+  a ostalo se vraća u prethodno stanje.
 
 ### Stanje
 
@@ -450,7 +500,9 @@ naredbi, zaglavlja poruka) spremati u `results/`.
    `systemctl is-active opendkim` (`active`), `systemctl is-enabled opendkim`
    (`enabled`) i `python3 -B -m dmarclab status` (redak „OpenDKIM“: sluša).
    `dkim configure` mora ispisati „opendkim-testkey … key OK“, a
-   `stat -c '%U:%G %a' /etc/opendkim-unbound.conf` mora dati `root:root 644`.
+   `stat -c '%U:%G %a' /etc/opendkim-unbound.conf` mora dati `root:root 644`
+   (ako `dkim configure` javi da datoteka „nije sigurna za OpenDKIM“,
+   popraviti je ispisanom naredbom pa ponoviti).
    Na VM-icama na kojima je rješenje već upisano ručno, probni prikaz mora
    javiti „Nema promjene“ (ili samo pokretanje servisa, ako ne radi).
 6. **Potpisivanje** – na Senderu:
@@ -463,7 +515,9 @@ naredbi, zaglavlja poruka) spremati u `results/`.
    `DKIM-Signature: … d=tvrtka.test; s=mail; a=rsa-sha256`.
 7. **Provjera potpisa** – na Testeru:
    `python3 -B -m dmarclab mail fetch --user korisnik --last 1` mora pokazati
-   `[pouzdano]` i `dkim=pass header.d=tvrtka.test`.
+   `[pouzdano]` i `dkim=pass header.d=tvrtka.test`. To je konačni dokaz da
+   DKIM radi: rezultat upisuje sam Receiver, a `opendkim-testkey` iz koraka
+   4 i 5 provjerava samo dohvat ključa.
 8. **Negativni slučajevi:**
    - poruku iz koraka 6 spremiti kao `.eml`, promijeniti joj `Subject` i
      poslati s Testera izravno Receiveru
@@ -502,5 +556,9 @@ Nakon uspješne provjere u `lab.toml` se `opendkim` premješta iz
 `services_inactive` u `services_active` (Sender i Receiver); to je zaseban
 commit nakon provjere.
 
-Jedinični testovi (Windows): `python -m pytest` – 167 prolaza, 1 preskočen
-(provjera POSIX dozvola, koja se na Windowsu ne može izvesti).
+Jedinični testovi (Windows): `python -m pytest` – 206 prolaza, 1 preskočen
+(provjera POSIX dozvola, koja se na Windowsu ne može izvesti). Testovi koji
+provjeravaju stvarne dozvole datoteka (755/644, umask) izvršavaju se u
+potpunosti samo na Linuxu; na VM-u ih pokreće
+`python3 -B -m pytest tests/test_dkim.py tests/test_system.py`, ako je
+pytest ondje dostupan.

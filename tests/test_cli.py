@@ -380,9 +380,22 @@ def test_postfix_milter_dry_run_and_apply(milter_vm, capsys):
 def test_postfix_milter_is_refused_while_opendkim_is_not_listening(milter_vm, capsys):
     milter_vm["milter_up"] = False
     assert cli.main(["postfix", "milter"]) == cli.EXIT_OK                  # dry-run only warns
-    assert "UPOZORENJE: OpenDKIM ne sluša" in capsys.readouterr().out
+    assert "UPOZORENJE: opendkim ne sluša na 127.0.0.1:8891" in capsys.readouterr().out
     assert cli.main(["postfix", "milter", "--apply"]) == cli.EXIT_ERROR
-    assert "tempfail" in capsys.readouterr().err and milter_vm["applied"] == []
+    assert "bez opendkim" in capsys.readouterr().err and milter_vm["applied"] == []
+
+
+@pytest.mark.parametrize(("closed", "names"), [({8893}, "opendmarc"), ({8891, 8893}, "opendkim, opendmarc")])
+def test_receiver_milter_chain_is_refused_until_both_milters_listen(milter_vm, monkeypatch, capsys, closed, names):
+    monkeypatch.setattr(system, "require_role", lambda cfg, *roles: cfg.vms["receiver"])
+    monkeypatch.setattr(system, "port_open", lambda ip, port, timeout=3: port not in closed)
+    assert cli.main(["postfix", "milter"]) == cli.EXIT_OK
+    assert "UPOZORENJE: opendmarc ne sluša na 127.0.0.1:8893; najprije 'dmarc configure --apply'" in \
+        capsys.readouterr().out
+    assert cli.main(["postfix", "milter", "--apply"]) == cli.EXIT_ERROR
+    assert f"bez {names} Postfix" in capsys.readouterr().err and milter_vm["applied"] == []
+    monkeypatch.setattr(system, "port_open", lambda ip, port, timeout=3: True)
+    assert cli.main(["postfix", "milter", "--apply"]) == cli.EXIT_OK and len(milter_vm["applied"]) == 1
 
 
 def test_postfix_milter_reports_no_change(milter_vm, capsys):

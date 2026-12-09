@@ -492,6 +492,21 @@ def test_signing_is_refused_until_key_and_dns_match(sender_key, problem, message
         dkim.check_sender_key_ready(load_config(DEFAULT_CONFIG_PATH))
 
 
+def test_candidate_check_uses_the_new_unbound_file_not_the_live_one(opendkim_host, monkeypatch):
+    seen = []
+
+    def check(path):
+        text = path.read_text(encoding="utf-8")
+        resolver = [line.split(None, 1)[1] for line in text.splitlines() if line.startswith("ResolverConfiguration")]
+        seen.append((resolver, Path(resolver[0]).read_text(encoding="utf-8")))
+
+    monkeypatch.setattr(dkim, "check_config", check)
+    change = receiver_change(opendkim_host["conf"])
+    dkim.validate_candidate(change, dkim.ConfigChange(Path("/etc/opendkim-unbound.conf"), "", UNBOUND_BLOCK, False))
+    [(resolver, unbound_text)] = seen
+    assert resolver[0] != "/etc/opendkim-unbound.conf" and unbound_text == UNBOUND_BLOCK
+
+
 def test_live_lookup_runs_last_and_a_failure_undoes_everything(opendkim_host, tmp_path):
     unbound_path = tmp_path / "opendkim-unbound.conf"
     seen = []

@@ -436,11 +436,20 @@ def check_config(path: Path) -> None:
         raise OpenDkimConfigError(f"opendkim -n je odbio konfiguraciju {path}:\n{output}")
 
 
-def validate_candidate(change: ConfigChange) -> None:
-    """Check the NEW configuration in a temporary file, before the live file is touched."""
+def validate_candidate(change: ConfigChange, unbound: ConfigChange | None = None) -> None:
+    """Check the NEW configuration in a temporary file, before the live file is touched.
+
+    With `unbound`, the candidate's ResolverConfiguration names a temporary
+    copy of the NEW Unbound file, which may not exist on the VM yet.
+    """
     with tempfile.TemporaryDirectory() as tmp:
         candidate = Path(tmp) / change.path.name
-        candidate.write_text(change.new_text, encoding="utf-8", newline="\n")
+        text = change.new_text
+        if unbound is not None:
+            unbound_file = Path(tmp) / unbound.path.name
+            unbound_file.write_text(unbound.new_text, encoding="utf-8", newline="\n")
+            text = _point_resolver_to(text, unbound_file)
+        candidate.write_text(text, encoding="utf-8", newline="\n")
         check_config(candidate)
 
 

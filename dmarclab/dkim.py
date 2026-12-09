@@ -15,6 +15,7 @@ import re
 import shutil
 import stat
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -452,6 +453,7 @@ def apply_opendkim_config(
     attempts: int = 10,
     delay: float = 1.0,
     unbound: ConfigChange | None = None,
+    verify: Callable[[], object] | None = None,
 ) -> Path:
     """Back up, write, check, enable + restart and wait for the milter; undo everything on failure.
 
@@ -459,8 +461,10 @@ def apply_opendkim_config(
     backed up and changed in place, a missing one is created. Both backups go
     into the same <backup_root>/<UTC time>/ folder. On failure every file is
     restored, a file created by THIS run is removed (never one that existed
-    before), and the service returns to the state it had before. Returns the
-    backup path of opendkim.conf.
+    before), and the service returns to the state it had before. `verify`
+    runs last, against the live configuration (dkim configure passes the
+    opendkim-testkey lookup); if it fails, everything is undone as well.
+    Returns the backup path of opendkim.conf.
     """
     active, enabled = system.service_state(SERVICE)
     now = datetime.now(timezone.utc)
@@ -480,6 +484,8 @@ def apply_opendkim_config(
         check_config(change.path)
         system.enable_and_restart(SERVICE)
         system.wait_for_port("127.0.0.1", MILTER_PORT, attempts, delay)
+        if verify is not None:
+            verify()
     except (DmarcLabError, OSError) as exc:
         failures = _undo_opendkim_apply(change, backup, unbound, unbound_backup, created, active, enabled)
         if failures:

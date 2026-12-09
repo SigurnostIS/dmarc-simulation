@@ -492,6 +492,22 @@ def test_signing_is_refused_until_key_and_dns_match(sender_key, problem, message
         dkim.check_sender_key_ready(load_config(DEFAULT_CONFIG_PATH))
 
 
+def test_live_lookup_runs_last_and_a_failure_undoes_everything(opendkim_host, tmp_path):
+    unbound_path = tmp_path / "opendkim-unbound.conf"
+    seen = []
+
+    def lookup_fails():
+        seen.append((opendkim_host["commands"][-1], unbound_path.exists()))
+        raise DkimKeyError("opendkim-testkey nije uspio dohvatiti ključ")
+
+    with pytest.raises(dkim.OpenDkimConfigError, match="novostvorena datoteka .* je uklonjena.*testkey"):
+        dkim.apply_opendkim_config(receiver_change(opendkim_host["conf"]), tmp_path / "backups", 1, 0,
+                                   unbound=dkim.plan_unbound_config(unbound_path), verify=lookup_fails)
+    assert seen == [("wait 127.0.0.1:8891", True)]            # after the restart, with both files live
+    assert not unbound_path.exists() and opendkim_host["conf"].read_text(encoding="utf-8") == CONF
+    assert opendkim_host["restored"] == [("inactive", "disabled")]
+
+
 # --- Key lookup through opendkim-testkey: the command is replaced by a stand-in ---
 
 @pytest.fixture

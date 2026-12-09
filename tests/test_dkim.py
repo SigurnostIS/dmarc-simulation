@@ -1,5 +1,6 @@
 import base64
 import os
+import re
 import shutil
 import stat
 import sys
@@ -265,15 +266,93 @@ def test_conflicting_unbound_settings_are_refused(text, message):
         dkim.unbound_config_text(text)
 
 
-def test_unbound_plan_creates_a_missing_file_and_never_writes(tmp_path):
+def test_unbound_plan_creates_a_missing_file_and_never_writes(tmp_path, monkeypatch):
     path = tmp_path / "opendkim-unbound.conf"
+    monkeypatch.setattr(dkim, "unbound_file_problems", lambda p: pytest.fail("a missing file has nothing to check"))
     change = dkim.plan_unbound_config(path)
     assert not change.exists and change.changed and change.new_text == UNBOUND_BLOCK
     assert not path.exists()
 
+    checked = []
+    monkeypatch.setattr(dkim, "unbound_file_problems", lambda p: checked.append(p) or [])
     path.write_text(UNBOUND_BY_HAND, encoding="utf-8", newline="\n")
     change = dkim.plan_unbound_config(path)
-    assert change.exists and not change.changed
+    assert change.exists and not change.changed and checked == [path]
+
+
+# --- Ownership and permissions of an existing Unbound file (metadata only, stand-in files) ---
+
+class FakeUnboundFile:
+    def __init__(self, uid=0, gid=0, mode=0o644, kind=stat.S_IFREG):
+        self.uid, self.gid, self.mode, self.kind = uid, gid, mode, kind
+
+    def lstat(self):
+        return os.stat_result((self.kind | self.mode, 0, 0, 1, self.uid, self.gid, 0, 0, 0, 0))
+
+    def __str__(self):
+        return "/etc/opendkim-unbound.conf"
+
+
+OPENDKIM_UID, OPENDKIM_GID = 112, 113
+
+
+@pytest.fixture
+def lab_users(monkeypatch):
+    """User names and the opendkim primary group as on the VMs (pwd is Unix only)."""
+    names = {0: "root", 1000: "vboxuser", OPENDKIM_UID: "opendkim"}
+    monkeypatch.setattr(dkim, "_owner_name", lambda uid: names.get(uid, str(uid)))
+    monkeypatch.setattr(dkim, "_primary_gid", lambda user: OPENDKIM_GID if user == "opendkim" else None)
+
+
+@pytest.mark.parametrize("fake", [
+    FakeUnboundFile(mode=0o644),                                   # what dmarclab creates; the hand-made fix
+    FakeUnboundFile(mode=0o444),
+    FakeUnboundFile(gid=OPENDKIM_GID, mode=0o640),                 # readable through the opendkim group
+])
+def test_safe_unbound_files_have_no_problems(lab_users, fake):
+    assert dkim.unbound_file_problems(fake) == []
+
+
+@pytest.mark.parametrize(("fake", "message"), [
+    (FakeUnboundFile(uid=1000), r"mora pripadati korisniku root \(trenutno: vboxuser\)"),
+    (FakeUnboundFile(uid=OPENDKIM_UID), r"mora pripadati korisniku root \(trenutno: opendkim\)"),
+    (FakeUnboundFile(mode=0o664), r"ne smije biti zapisiva za grupu ni ostale \(dozvole 664\)"),
+    (FakeUnboundFile(mode=0o646), r"ne smije biti zapisiva za grupu ni ostale \(dozvole 646\)"),
+    (FakeUnboundFile(mode=0o600), r"mora biti čitljiva korisniku opendkim \(dozvole 600"),
+    (FakeUnboundFile(gid=0, mode=0o640), r"mora biti čitljiva korisniku opendkim \(dozvole 640"),
+    (FakeUnboundFile(mode=0o777, kind=stat.S_IFLNK), "mora biti obična datoteka"),
+])
+def test_unsafe_unbound_files_are_reported(lab_users, fake, message):
+    problems = dkim.unbound_file_problems(fake)
+    assert len(problems) == 1 and re.search(message, problems[0])
+
+
+def test_group_read_does_not_count_without_an_opendkim_user(monkeypatch):
+    monkeypatch.setattr(dkim, "_primary_gid", lambda user: None)
+    problems = dkim.unbound_file_problems(FakeUnboundFile(gid=OPENDKIM_GID, mode=0o640))
+    assert len(problems) == 1 and "čitljiva korisniku opendkim" in problems[0]
+
+
+def test_unbound_plan_refuses_an_unsafe_file_and_shows_the_fix(tmp_path, monkeypatch):
+    path = tmp_path / "opendkim-unbound.conf"
+    path.write_text(UNBOUND_BY_HAND, encoding="utf-8", newline="\n")
+    problem = f"{path} ne smije biti zapisiva za grupu ni ostale (dozvole 666)"
+    monkeypatch.setattr(dkim, "unbound_file_problems", lambda p: [problem])
+    with pytest.raises(dkim.OpenDkimConfigError) as raised:
+        dkim.plan_unbound_config(path)
+    message = str(raised.value)
+    assert "nije sigurna za OpenDKIM" in message and problem in message and "ne mijenja sam" in message
+    assert f"sudo chown root:root {path} && sudo chmod 644 {path}" in message
+    assert path.read_text(encoding="utf-8") == UNBOUND_BY_HAND
+
+
+def test_unbound_plan_does_not_suggest_chmod_for_something_that_is_not_a_file(tmp_path, monkeypatch):
+    path = tmp_path / "opendkim-unbound.conf"
+    path.mkdir()                                                   # as with a symlink, chmod would be wrong
+    monkeypatch.setattr(dkim, "unbound_file_problems", lambda p: [f"{p} mora biti obična datoteka"])
+    with pytest.raises(dkim.OpenDkimConfigError, match="Uklonite je ručno") as raised:
+        dkim.plan_unbound_config(path)
+    assert "chmod" not in str(raised.value) and path.is_dir()
 
 
 def test_sender_signs_only_its_own_mail_and_receiver_only_verifies():
@@ -329,6 +408,8 @@ def opendkim_host(monkeypatch, tmp_path):
     monkeypatch.setattr(system, "restore_service",
                         lambda name, active, enabled: state["restored"].append((active, enabled))
                         or real_restore(name, active, enabled))
+    # Files in tmp_path belong to the test user, not root; ownership checks have their own tests.
+    monkeypatch.setattr(dkim, "unbound_file_problems", lambda path: [])
     return state
 
 

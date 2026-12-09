@@ -188,6 +188,8 @@ def opendkim_vm(monkeypatch):
         path = Path("/etc/opendkim-unbound.conf")
         if state["unbound"] == "missing":
             return cli.dkim.ConfigChange(path, "", "server:\n", exists=False)
+        if state["unbound"] == "unsafe":
+            raise cli.dkim.OpenDkimConfigError(f"Postojeća datoteka {path} nije sigurna za OpenDKIM")
         return cli.dkim.ConfigChange(path, "server:\n", "server:\n")
 
     def apply(change, backup_root, unbound=None, verify=None):
@@ -312,6 +314,16 @@ def test_dkim_configure_apply_passes_the_unbound_plan_and_the_live_lookup(opendk
     opendkim_vm["applied"].clear()
     assert cli.main(["dkim", "configure", "--apply"]) == cli.EXIT_OK
     assert "prije nije postojala" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("changed", [True, False])               # also when nothing else would change
+def test_dkim_configure_stops_when_the_unbound_file_is_unsafe(opendkim_vm, capsys, changed):
+    opendkim_vm["unbound"], opendkim_vm["changed"] = "unsafe", changed
+    opendkim_vm["service"] = ("active", "enabled")
+    assert cli.main(["dkim", "configure", "--apply"]) == cli.EXIT_ERROR
+    captured = capsys.readouterr()
+    assert "nije sigurna za OpenDKIM" in captured.err and "Nema promjene" not in captured.out
+    assert opendkim_vm["applied"] == [] and opendkim_vm["lookups"] == []
 
 
 def test_dkim_configure_stops_when_opendkim_cannot_see_the_key(opendkim_vm, monkeypatch, capsys):

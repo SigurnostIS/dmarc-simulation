@@ -223,6 +223,15 @@ def _owner_name(uid: int) -> str:
         return str(uid)
 
 
+def _primary_gid(user: str) -> int | None:
+    import pwd  # Unix only; runs on the mail VMs
+
+    try:
+        return pwd.getpwnam(user).pw_gid
+    except KeyError:
+        return None
+
+
 # --------------------------------------------------------------------------
 # opendkim.conf editing (pure text; nothing is written here)
 # --------------------------------------------------------------------------
@@ -418,14 +427,60 @@ def plan_opendkim_config(cfg: LabConfig, role: str, path: Path = CONFIG_PATH) ->
 
 
 def plan_unbound_config(path: Path = UNBOUND_CONFIG_PATH) -> ConfigChange:
-    """Compute the Unbound file for OpenDKIM (a missing file is to be created) without writing."""
+    """Compute the Unbound file for OpenDKIM (a missing file is to be created) without writing.
+
+    An existing file must pass unbound_file_problems(); an unsafe one is
+    refused with the commands that fix it, and never changed by dmarclab.
+    """
     try:
-        old_text = path.read_text(encoding="utf-8")
+        info = path.lstat()
     except FileNotFoundError:
         return ConfigChange(path, "", unbound_config_text(""), exists=False)
     except OSError as exc:
+        raise OpenDkimConfigError(f"Datoteku {path} nije moguće provjeriti: {exc}") from None
+    problems = unbound_file_problems(path)
+    if problems:
+        if stat.S_ISREG(info.st_mode):
+            fix = (f"Ako je sadržaj ispravan, popravite vlasnika i dozvole:\n"
+                   f"  sudo chown root:root {path} && sudo chmod 644 {path}")
+        else:
+            fix = (f"Uklonite je ručno ({path} nije obična datoteka), pa ponovno pokrenite "
+                   f"'dkim configure', koji će stvoriti ispravnu datoteku.")
+        raise OpenDkimConfigError(
+            f"Postojeća datoteka {path} nije sigurna za OpenDKIM:\n- " + "\n- ".join(problems)
+            + f"\ndmarclab je ne mijenja sam. {fix}"
+        )
+    try:
+        old_text = path.read_text(encoding="utf-8")
+    except OSError as exc:
         raise OpenDkimConfigError(f"Datoteku {path} nije moguće pročitati: {exc}") from None
     return ConfigChange(path, old_text, unbound_config_text(old_text))
+
+
+def unbound_file_problems(path: Path, user: str = KEY_OWNER) -> list[str]:
+    """What makes an existing Unbound file unsafe or unreadable for OpenDKIM; empty if nothing.
+
+    The file decides how OpenDKIM looks up DKIM keys, so only root may own and
+    change it, and OpenDKIM must still read it after switching to UserID
+    `user` (readable by others, or by the user's primary group). Only the
+    file's metadata is inspected; a symlink is not followed.
+    """
+    try:
+        info = path.lstat()
+    except OSError as exc:
+        return [f"{path} nije moguće provjeriti: {exc}"]
+    if not stat.S_ISREG(info.st_mode):
+        return [f"{path} mora biti obična datoteka, a ne simbolička veza ili nešto drugo"]
+    mode = stat.S_IMODE(info.st_mode)
+    problems = []
+    if info.st_uid != 0:
+        problems.append(f"{path} mora pripadati korisniku root (trenutno: {_owner_name(info.st_uid)})")
+    if mode & 0o022:
+        problems.append(f"{path} ne smije biti zapisiva za grupu ni ostale (dozvole {mode:o})")
+    group_can_read = bool(mode & 0o040) and info.st_gid == _primary_gid(user)
+    if not (mode & 0o004 or group_can_read):
+        problems.append(f"{path} mora biti čitljiva korisniku {user} (dozvole {mode:o}, potrebno npr. 644)")
+    return problems
 
 
 def check_config(path: Path) -> None:

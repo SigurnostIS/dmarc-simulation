@@ -2,17 +2,20 @@
 
 OpenDMARC evaluates DMARC for incoming mail; this module never does. It
 plans the changes to /etc/opendmarc.conf (the "dmarclab dmarc" block, edited
-with the same helper as opendkim.conf) and checks, from file metadata only,
-that the daemon will be able to read its configuration and write its
-HistoryFile. Nothing here writes a file or touches a service.
+with the same helper as opendkim.conf), checks from file metadata that the
+daemon can read its configuration and write its HistoryFile, lets OpenDMARC
+itself check the candidate (opendmarc -n), and applies the change with a
+backup and a full rollback. Planning and checking never write anything.
 """
 
 from __future__ import annotations
 
+import re
 import stat
+from datetime import datetime, timezone
 from pathlib import Path
 
-from . import dkim
+from . import dkim, system
 from .config import DmarcLabError, LabConfig
 
 CONFIG_PATH = Path("/etc/opendmarc.conf")
@@ -164,3 +167,113 @@ def history_problems(directory: Path = HISTORY_DIR, file: Path = HISTORY_FILE, u
         if file_owner != user:
             problems.append(f"{file} mora pripadati korisniku {user} (trenutno: {file_owner})")
     return problems
+
+
+# --------------------------------------------------------------------------
+# The systemd unit must not override opendmarc.conf
+# --------------------------------------------------------------------------
+# The packaged unit runs plain /usr/sbin/opendmarc (checked in the lab, step
+# 0d). A drop-in or an ExecStart with -p (socket), -c (config file) or -P (PID
+# file) would silently override what this module writes, so it is refused.
+
+UNIT_PROPERTIES = ("ExecStart", "DropInPaths", "PIDFile")
+OVERRIDING_OPTIONS = ("-p", "-c", "-P")
+_ARGV_RE = re.compile(r"argv\[\]=([^;]*)")
+
+
+def unit_problems(show_output: str) -> list[str]:
+    """What in `systemctl show opendmarc` output would override opendmarc.conf; empty if nothing."""
+    values = dict(line.split("=", 1) for line in show_output.splitlines() if "=" in line)
+    problems = []
+    commands = _ARGV_RE.findall(values.get("ExecStart", ""))
+    if len(commands) != 1:
+        problems.append(f"ExecStart jedinice opendmarc nije moguće pouzdano pročitati ('{values.get('ExecStart', '')}')")
+    for command in commands:
+        args = command.split()[1:]
+        overriding = [arg for arg in args if arg.startswith(OVERRIDING_OPTIONS)]
+        if overriding:
+            problems.append(f"ExecStart predaje {' '.join(overriding)} i time nadjačava opendmarc.conf ({command.strip()})")
+    if values.get("DropInPaths", "").strip():
+        problems.append(f"jedinica opendmarc ima drop-in datoteke: {values['DropInPaths'].strip()}")
+    if values.get("PIDFile", "").strip() != SYSTEMD_PID_FILE:
+        problems.append(f"PIDFile jedinice je '{values.get('PIDFile', '').strip()}', a očekivano je {SYSTEMD_PID_FILE}")
+    return problems
+
+
+def check_unit() -> None:
+    """Refuse when the systemd unit would override the socket, config file or PID file."""
+    result = system.run(["systemctl", "show", SERVICE, *(f"--property={name}" for name in UNIT_PROPERTIES)])
+    if result.returncode != 0:
+        raise OpenDmarcConfigError(f"systemctl show {SERVICE} nije uspio: {(result.stdout + result.stderr).strip()}")
+    problems = unit_problems(result.stdout)
+    if problems:
+        raise OpenDmarcConfigError(
+            f"systemd jedinica {SERVICE} nije u očekivanom stanju:\n- " + "\n- ".join(problems)
+            + "\ndmarclab ne mijenja jedinicu. Pregledajte 'systemctl cat opendmarc' i uklonite nadjačavanje ručno."
+        )
+
+
+# --------------------------------------------------------------------------
+# Checking and applying the configuration (the caller checks the VM role)
+# --------------------------------------------------------------------------
+
+def check_config(path: Path) -> None:
+    """Let OpenDMARC itself parse the configuration (opendmarc -n -c) and raise if it refuses."""
+    result = system.run(["opendmarc", "-n", "-c", str(path)])
+    if result.returncode != 0:
+        output = (result.stdout + result.stderr).strip()
+        raise OpenDmarcConfigError(f"opendmarc -n je odbio konfiguraciju {path}:\n{output}")
+
+
+def validate_candidate(change: dkim.ConfigChange) -> None:
+    """Check the NEW configuration in a temporary, world-readable file before the live file is touched.
+
+    The candidate holds no secret, only option values; the folder and file
+    modes are the same as for the OpenDKIM candidate (755/644).
+    """
+    with dkim._readable_temp_dir() as folder:
+        candidate = folder / change.path.name
+        dkim._write_readable(candidate, change.new_text)
+        check_config(candidate)
+
+
+def apply_opendmarc_config(change: dkim.ConfigChange, backup_root: Path, attempts: int = 10,
+                           delay: float = 1.0) -> Path:
+    """Back up, write, check, enable + restart and wait for port 8893; undo everything on failure.
+
+    On failure opendmarc.conf is restored from the backup and the service
+    returns to the state it had before (for the first run: stopped and
+    disabled). Every restore step is attempted even if one fails, and the
+    error names only what is left to do by hand. Returns the backup path.
+    """
+    active, enabled = system.service_state(SERVICE)
+    backup = system.backup_file(change.path, backup_root, datetime.now(timezone.utc))
+    try:
+        system.write_in_place(change.path, change.new_text.encode("utf-8"))
+        check_config(change.path)
+        system.enable_and_restart(SERVICE)
+        system.wait_for_port("127.0.0.1", MILTER_PORT, attempts, delay)
+    except (DmarcLabError, OSError) as exc:
+        steps = [
+            (lambda: system.write_in_place(change.path, backup.read_bytes()),
+             f"vratite {change.path} iz sigurnosne kopije {backup}"),
+            (lambda: system.restore_service(SERVICE, active, enabled),
+             f"vratite servis {SERVICE} u prethodno stanje ({active}, {enabled})"),
+        ]
+        failures = []
+        for step, instruction in steps:
+            try:
+                step()
+            except (DmarcLabError, OSError) as restore_exc:
+                failures.append((str(restore_exc), instruction))
+        if failures:
+            raise OpenDmarcConfigError(
+                f"Izmjena nije uspjela ({exc}) i VRAĆANJE NIJE USPJELO "
+                f"({'; '.join(error for error, _ in failures)}). Ostali koraci vraćanja su uspjeli. "
+                f"Ručno: {'; '.join(todo for _, todo in failures)}."
+            ) from None
+        raise OpenDmarcConfigError(
+            f"Izmjena nije uspjela; {change.path} je vraćen iz {backup}, a servis {SERVICE} "
+            f"u prethodno stanje ({active}, {enabled}). Razlog: {exc}"
+        ) from None
+    return backup

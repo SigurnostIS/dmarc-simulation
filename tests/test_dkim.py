@@ -245,6 +245,18 @@ def test_unbound_file_fixed_by_hand_is_left_as_it_is():
     assert dkim.unbound_config_text('server:\n  local-zone: test nodefault  # lab\n').count("local-zone") == 1
 
 
+@pytest.mark.parametrize("line", [
+    "local-zone: test. nodefault",                                 # without quotes
+    'local-zone: "test" nodefault',                                # without the final dot
+    'local-zone: "TEST." NODEFAULT',                               # upper case
+    'local-zone: "test." nodefault  # lab fix',                    # comment at the end
+    'local-zone:\t"test."\tnodefault',                             # tabs
+])
+def test_hand_written_nodefault_variants_are_accepted(line):
+    text = f"server:\n    {line}\n"
+    assert dkim.unbound_config_text(text) == text
+
+
 def test_missing_setting_goes_into_the_block_and_other_lines_stay():
     assert dkim.unbound_config_text("") == UNBOUND_BLOCK                     # new file: no leading blank line
     other = "server:\n    verbosity: 1\n"
@@ -257,6 +269,7 @@ def test_missing_setting_goes_into_the_block_and_other_lines_stay():
 
 @pytest.mark.parametrize(("text", "message"), [
     ('server:\n    local-zone: "test." static\n', "Uredite ručno"),
+    ('server:\n    local-zone: "test." transparent\n', "Uredite ručno"),   # only nodefault was tried in the lab
     ('forward-zone:\n    local-zone: "test." nodefault\n', r"odjeljak forward-zone:"),
     ('local-zone: "test." nodefault\n', r"\(izvan svakog odjeljka\)"),
     (UNBOUND_BY_HAND + '    local-zone: "test." nodefault\n', "više puta"),
@@ -665,6 +678,26 @@ def test_live_lookup_runs_last_and_a_failure_undoes_everything(opendkim_host, tm
     assert seen == [("wait 127.0.0.1:8891", True)]            # after the restart, with both files live
     assert not unbound_path.exists() and opendkim_host["conf"].read_text(encoding="utf-8") == CONF
     assert opendkim_host["restored"] == [("inactive", "disabled")]
+
+
+@pytest.mark.parametrize("role", ["sender", "receiver"])
+@pytest.mark.parametrize("unbound_start", [None, UNBOUND_BY_HAND])      # fresh VM / fixed by hand
+def test_apply_then_plan_again_finds_nothing_to_change(opendkim_host, tmp_path, role, unbound_start):
+    cfg, conf = load_config(DEFAULT_CONFIG_PATH), opendkim_host["conf"]
+    unbound_path = tmp_path / "opendkim-unbound.conf"
+    if unbound_start is not None:
+        unbound_path.write_text(unbound_start, encoding="utf-8", newline="\n")
+    change = dkim.plan_opendkim_config(cfg, role, conf)
+    unbound = dkim.plan_unbound_config(unbound_path)
+    assert change.changed and unbound.changed == (unbound_start is None)
+
+    dkim.apply_opendkim_config(change, tmp_path / "backups", 1, 0, unbound=unbound)
+    assert conf.read_text(encoding="utf-8") == change.new_text
+    assert unbound_path.read_text(encoding="utf-8") == unbound.new_text
+
+    again, unbound_again = dkim.plan_opendkim_config(cfg, role, conf), dkim.plan_unbound_config(unbound_path)
+    assert not again.changed and not unbound_again.changed
+    assert again.new_text.count(f"ResolverConfiguration {dkim.UNBOUND_CONFIG_PATH.as_posix()}") == 1
 
 
 def test_testkey_timeout_is_a_command_error(monkeypatch):

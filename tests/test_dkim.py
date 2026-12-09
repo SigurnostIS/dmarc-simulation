@@ -278,13 +278,25 @@ def test_sender_signs_only_its_own_mail_and_receiver_only_verifies():
     cfg = load_config(DEFAULT_CONFIG_PATH)
     sender = dkim.opendkim_settings(cfg, "sender")
     receiver = dkim.opendkim_settings(cfg, "receiver")
-    common = {"Socket": "inet:8891@127.0.0.1", "Nameservers": "192.168.50.20", "TrustAnchorFile": None}
+    common = {"Socket": "inet:8891@127.0.0.1", "Nameservers": "192.168.50.20",
+              "ResolverConfiguration": "/etc/opendkim-unbound.conf", "TrustAnchorFile": None}
     assert sender == {**common, "Mode": "s", "Domain": "tvrtka.test", "Selector": "mail",
                       "KeyFile": "/etc/dkimkeys/mail.private", "InternalHosts": "127.0.0.1,192.168.50.10"}
     assert receiver == {**common, "Mode": "v", "AuthservID": "mail.primatelj.test"}
     assert receiver["AuthservID"] in cfg.trusted_authserv_ids()       # auth_results trusts its results
     with pytest.raises(dkim.OpenDkimConfigError, match="tester"):
         dkim.opendkim_settings(cfg, "tester")
+
+
+@pytest.mark.parametrize("role", ["sender", "receiver"])
+def test_resolver_configuration_added_by_hand_in_the_block_is_not_changed(role):
+    settings = dkim.opendkim_settings(load_config(DEFAULT_CONFIG_PATH), role)
+    without = {key: value for key, value in settings.items() if key != "ResolverConfiguration"}
+    before_fix = dkim.set_config_keys(CONF, without, NOTE)                 # as Phase 3 first wrote it
+    by_hand = before_fix.replace("# END dmarclab dkim",
+                                 "ResolverConfiguration /etc/opendkim-unbound.conf\n# END dmarclab dkim")
+    assert dkim.set_config_keys(by_hand, settings, NOTE) == by_hand
+    assert dkim.set_config_keys(before_fix, settings, NOTE) == by_hand      # a fresh VM gets the same line
 
 
 # --- Applying opendkim.conf: opendkim -n, systemctl and the milter port are replaced ---

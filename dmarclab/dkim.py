@@ -361,10 +361,14 @@ def opendkim_settings(cfg: LabConfig, role: str) -> dict[str, str | None]:
     """opendkim.conf options for the Sender (sign only) or the Receiver (verify only)."""
     common: dict[str, str | None] = {
         "Socket": OPENDKIM_SOCKET,
-        # OpenDKIM resolves DNS itself (libunbound), not through systemd-resolved.
+        # OpenDKIM resolves DNS with its own libunbound. Nameservers only ADDS
+        # BIND as a forwarder (next to the resolv.conf stub 127.0.0.53); it does
+        # not lift the built-in "test." zone, which ResolverConfiguration does.
         "Nameservers": str(cfg.dns_server),
         "TrustAnchorFile": None,
     }
+    # Last in the block, so the line added by hand at the end of the block is not reordered.
+    resolver = {"ResolverConfiguration": UNBOUND_CONFIG_PATH.as_posix()}
     if role == "sender":
         sender = cfg.vms["sender"]
         assert sender.domain is not None
@@ -376,9 +380,10 @@ def opendkim_settings(cfg: LabConfig, role: str) -> dict[str, str | None]:
             "KeyFile": f"{KEY_DIR.as_posix()}/{cfg.dkim_selector}.private",
             # Only mail submitted on the Sender itself is signed; the Tester stays untrusted.
             "InternalHosts": f"127.0.0.1,{sender.ip}",
+            **resolver,
         }
     if role == "receiver":
-        return {**common, "Mode": "v", "AuthservID": cfg.vms["receiver"].hostname}
+        return {**common, "Mode": "v", "AuthservID": cfg.vms["receiver"].hostname, **resolver}
     raise OpenDkimConfigError(f"OpenDKIM se konfigurira samo na Senderu i Receiveru, ne na '{role}'.")
 
 

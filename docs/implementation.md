@@ -433,15 +433,26 @@ naredbi, zaglavlja poruka) spremati u `results/`.
    mora vratiti `v=DKIM1; h=sha256; k=rsa; p=…`.
 4. **Sender** – provjera ključa bez aplikacije (ručno):
    ```
-   sudo opendkim-testkey -d tvrtka.test -s mail -k /etc/dkimkeys/mail.private -vvv
+   sudo opendkim-testkey -x /etc/opendkim.conf -d tvrtka.test -s mail -k /etc/dkimkeys/mail.private -vvv; echo "exit=$?"
    sudo openssl pkey -in /etc/dkimkeys/mail.private -pubout -outform DER | base64 -w0
    ```
-   Prva naredba mora javiti „key OK“ („key not secure“ je očekivan jer nema
-   DNSSEC-a). Izlaz druge mora biti jednak vrijednosti `p=` iz koraka 3.
+   `-x` je obavezan: bez njega `opendkim-testkey` ne čita `Nameservers` ni
+   `ResolverConfiguration` i ne razrješava kao servis. Ova ručna provjera ima
+   smisla tek kad su `ResolverConfiguration` i `/etc/opendkim-unbound.conf`
+   na mjestu (korak 5); `dkim configure` istu provjeru već prije toga radi
+   nad novom konfiguracijom. Prva naredba mora javiti „key OK“ i `exit=0`
+   („key not secure“ znači da je zapis pronađen, ali nije zaštićen
+   DNSSEC-om, što je ovdje očekivano). „record not found“ znači da OpenDKIM
+   zapis uopće nije dobio (vidi „Ako OpenDKIM ne vidi ključ“). Izlaz druge
+   naredbe mora biti jednak vrijednosti `p=` iz koraka 3.
 5. **Receiver, pa Sender:** `dkim configure --apply` i
    `postfix milter --apply`. Zatim `sudo postfix check` (bez upozorenja),
    `systemctl is-active opendkim` (`active`), `systemctl is-enabled opendkim`
    (`enabled`) i `python3 -B -m dmarclab status` (redak „OpenDKIM“: sluša).
+   `dkim configure` mora ispisati „opendkim-testkey … key OK“, a
+   `stat -c '%U:%G %a' /etc/opendkim-unbound.conf` mora dati `root:root 644`.
+   Na VM-icama na kojima je rješenje već upisano ručno, probni prikaz mora
+   javiti „Nema promjene“ (ili samo pokretanje servisa, ako ne radi).
 6. **Potpisivanje** – na Senderu:
    ```
    python3 -B -m dmarclab mail send --from zaposlenik@tvrtka.test --to korisnik@primatelj.test --server mail.tvrtka.test --subject "DKIM legitimna"
@@ -470,8 +481,26 @@ naredbi, zaglavlja poruka) spremati u `results/`.
 10. **Idempotentnost:** ponovno pokretanje svih naredbi mora javiti
     „Nema promjene“.
 
+### Ako OpenDKIM ne vidi ključ
+
+Simptom: `opendkim-testkey -x /etc/opendkim.conf …` javlja
+„record not found“, a `dig @192.168.50.20 mail._domainkey.tvrtka.test TXT`
+vraća zapis. Ključevi i DNS zapis tada su ispravni i **ne treba** ih
+mijenjati ni stvarati nove, niti instalirati pakete. Treba provjeriti:
+```
+sudo grep -n ResolverConfiguration /etc/opendkim.conf
+cat /etc/opendkim-unbound.conf
+```
+Mora postojati `ResolverConfiguration /etc/opendkim-unbound.conf`, a
+datoteka mora sadržavati `local-zone: "test." nodefault` u odjeljku
+`server:`. Ako nešto nedostaje, `sudo python3 -B -m dmarclab dkim configure`
+prikazuje što će dodati. Ne uklanjati tu konfiguraciju: bez nje provjera
+DKIM-a na Receiveru, `opendkim-testkey` i `dkim configure` opet ne vide
+ključ (potpisivanje samo po sebi ne treba DNS).
+
 Nakon uspješne provjere u `lab.toml` se `opendkim` premješta iz
 `services_inactive` u `services_active` (Sender i Receiver); to je zaseban
 commit nakon provjere.
 
-Jedinični testovi (Windows): `python -m pytest` – 136 prolaza.
+Jedinični testovi (Windows): `python -m pytest` – 167 prolaza, 1 preskočen
+(provjera POSIX dozvola, koja se na Windowsu ne može izvesti).

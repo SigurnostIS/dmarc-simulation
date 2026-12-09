@@ -86,7 +86,31 @@ def send(
     the outcome, not an exception.
     """
     header_from = check_lab_address(header_from)
-    envelope_from = check_lab_address(envelope_from or header_from)
+    if not recipients:
+        raise LabRestrictionError("Potreban je barem jedan primatelj.")
+    recipients = [check_lab_address(address) for address in recipients]
+    message = build_message(header_from, recipients, subject, body)
+    return send_raw(cfg, message.as_bytes(policy=policy.SMTP), envelope_from or header_from, recipients,
+                    server=server, resolver=resolver)
+
+
+def send_raw(
+    cfg: LabConfig,
+    raw: bytes,
+    envelope_from: str,
+    recipients: list[str],
+    *,
+    server: str | None = None,
+    resolver: Resolver = socket.getaddrinfo,
+) -> SendOutcome:
+    """Send an already built message (bytes) exactly as given; same checks and outcome as send().
+
+    The envelope sender, every recipient and the server must pass the lab
+    checks; the header From is the caller's responsibility (it is never a
+    destination). The bytes are not re-serialized, so a DKIM signature in
+    them stays as it was.
+    """
+    envelope_from = check_lab_address(envelope_from)
     if not recipients:
         raise LabRestrictionError("Potreban je barem jedan primatelj.")
     recipients = [check_lab_address(address) for address in recipients]
@@ -94,8 +118,8 @@ def send(
     server_name = server or cfg.mail_server_for_domain(recipients[0].split("@")[1]).hostname
     vm, ip = resolve_lab_server(cfg, server_name, resolver)
 
-    message = build_message(header_from, recipients, subject, body)
-    outcome = SendOutcome(server=vm.hostname, ip=ip, message_id=str(message["Message-ID"]))
+    message_id = parse_raw_message(raw).get("Message-ID", "")
+    outcome = SendOutcome(server=vm.hostname, ip=ip, message_id=str(message_id))
 
     client = smtplib.SMTP(timeout=TIMEOUT_SECONDS)
     try:
@@ -116,7 +140,7 @@ def send(
             return outcome
 
         try:
-            code, reply = client.data(message.as_bytes(policy=policy.SMTP))
+            code, reply = client.data(raw)
         except smtplib.SMTPDataError as exc:
             code, reply = exc.smtp_code, exc.smtp_error
         _step(outcome, "DATA", code, reply)

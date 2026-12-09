@@ -340,7 +340,8 @@ def unbound_config_text(text: str) -> str:
             continue
         if clause != "server" or zone.group(2).lower() != "nodefault":
             raise OpenDkimConfigError(
-                f"U Unbound konfiguraciji već postoji '{content}' (odjeljak {clause}:); "
+                f"U Unbound konfiguraciji već postoji '{content}' "
+                f"({f'odjeljak {clause}:' if clause else 'izvan svakog odjeljka'}); "
                 f"potreban je 'local-zone: \"{UNBOUND_ZONE}.\" nodefault' u odjeljku server:. Uredite ručno."
             )
         manual.append(content)
@@ -554,10 +555,11 @@ def apply_opendkim_config(
     except (DmarcLabError, OSError) as exc:
         failures = _undo_opendkim_apply(change, backup, unbound, unbound_backup, created, active, enabled)
         if failures:
-            copies = ", ".join(str(path) for path in (backup, unbound_backup) if path is not None)
+            errors = "; ".join(error for error, _ in failures)
+            todo = "; ".join(instruction for _, instruction in failures)
             raise OpenDkimConfigError(
-                f"Izmjena nije uspjela ({exc}) i VRAĆANJE NIJE USPJELO ({'; '.join(failures)}). "
-                f"Ručno vratite datoteke iz sigurnosne kopije: {copies}."
+                f"Izmjena nije uspjela ({exc}) i VRAĆANJE NIJE USPJELO ({errors}). "
+                f"Ostali koraci vraćanja su uspjeli. Ručno: {todo}."
             ) from None
         restored = f"{change.path} je vraćen iz {backup}"
         if unbound_backup is not None:
@@ -579,20 +581,30 @@ def _undo_opendkim_apply(
     created: system.CreatedFile | None,
     active: str,
     enabled: str,
-) -> list[str]:
-    """Try every restore step, even after one fails; return what could not be undone."""
-    steps = [lambda: system.write_in_place(change.path, backup.read_bytes())]
+) -> list[tuple[str, str]]:
+    """Try every restore step, even after one fails.
+
+    Returns (error, what to do by hand) for each step that failed, so the
+    message names only what is really left: a backup to copy back, a created
+    file to look at (it has no backup), or the service state to restore.
+    """
+    steps = [(lambda: system.write_in_place(change.path, backup.read_bytes()),
+              f"vratite {change.path} iz sigurnosne kopije {backup}")]
     if unbound is not None and unbound_backup is not None:
-        steps.append(lambda: system.write_in_place(unbound.path, unbound_backup.read_bytes()))
+        steps.append((lambda: system.write_in_place(unbound.path, unbound_backup.read_bytes()),
+                      f"vratite {unbound.path} iz sigurnosne kopije {unbound_backup}"))
     if created is not None:
-        steps.append(lambda: system.remove_created_file(created))
-    steps.append(lambda: system.restore_service(SERVICE, active, enabled))
+        steps.append((lambda: system.remove_created_file(created),
+                      f"datoteku {created.path} stvorio je ovaj postupak, ali je u međuvremenu promijenjena, "
+                      f"pa nije uklonjena (nema sigurnosne kopije); pregledajte je i uklonite ručno ako je višak"))
+    steps.append((lambda: system.restore_service(SERVICE, active, enabled),
+                  f"vratite servis {SERVICE} u prethodno stanje ({active}, {enabled})"))
     failures = []
-    for step in steps:
+    for step, instruction in steps:
         try:
             step()
         except (DmarcLabError, OSError) as exc:
-            failures.append(str(exc))
+            failures.append((str(exc), instruction))
     return failures
 
 

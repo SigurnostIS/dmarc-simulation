@@ -257,6 +257,7 @@ def test_missing_setting_goes_into_the_block_and_other_lines_stay():
 @pytest.mark.parametrize(("text", "message"), [
     ('server:\n    local-zone: "test." static\n', "Uredite ručno"),
     ('forward-zone:\n    local-zone: "test." nodefault\n', r"odjeljak forward-zone:"),
+    ('local-zone: "test." nodefault\n', r"\(izvan svakog odjeljka\)"),
     (UNBOUND_BY_HAND + '    local-zone: "test." nodefault\n', "više puta"),
     (UNBOUND_BY_HAND + "\n" + UNBOUND_BLOCK, "i ručno i u bloku"),
     (UNBOUND_BY_HAND + "# BEGIN dmarclab dkim\n", "Oznake bloka"),
@@ -449,10 +450,34 @@ def test_apply_restores_file_and_service_state_on_any_failure(opendkim_host, tmp
     assert opendkim_host["commands"][-2:] == ["systemctl disable", "systemctl stop"]
 
 
-def test_failed_restore_points_to_the_backup(opendkim_host, tmp_path):
+def test_failed_restore_names_only_what_is_left_to_do(opendkim_host, tmp_path):
     opendkim_host["fail"].update({"systemctl restart", "systemctl stop"})
-    with pytest.raises(dkim.OpenDkimConfigError, match="VRAĆANJE NIJE USPJELO.*sigurnosne kopije"):
+    with pytest.raises(dkim.OpenDkimConfigError) as raised:
         dkim.apply_opendkim_config(receiver_change(opendkim_host["conf"]), tmp_path / "backups", 1, 0)
+    message = str(raised.value)
+    assert "VRAĆANJE NIJE USPJELO (systemctl stop opendkim nije uspio" in message
+    assert "Ručno: vratite servis opendkim u prethodno stanje (inactive, disabled)." in message
+    assert "sigurnosne kopije" not in message                              # the file itself was restored
+    assert opendkim_host["conf"].read_text(encoding="utf-8") == CONF
+
+
+def test_failed_file_restore_points_to_its_backup(opendkim_host, tmp_path, monkeypatch):
+    real_write = system.write_in_place
+    conf = opendkim_host["conf"]
+
+    def write(path, content):
+        if path == conf and content == CONF.encode("utf-8"):               # only the restore fails
+            raise PermissionError(13, "Permission denied")
+        real_write(path, content)
+
+    monkeypatch.setattr(system, "write_in_place", write)
+    opendkim_host["fail"].add("opendkim -n")
+    with pytest.raises(dkim.OpenDkimConfigError) as raised:
+        dkim.apply_opendkim_config(receiver_change(conf), tmp_path / "backups", 1, 0)
+    message = str(raised.value)
+    backup = next((tmp_path / "backups").glob("*/opendkim.conf"))
+    assert f"Ručno: vratite {conf} iz sigurnosne kopije {backup}." in message
+    assert backup.read_text(encoding="utf-8") == CONF
 
 
 # --- Applying opendkim.conf together with /etc/opendkim-unbound.conf ---
@@ -526,8 +551,13 @@ def test_created_file_changed_by_someone_else_is_kept_and_reported(opendkim_host
         raise dkim.OpenDkimConfigError("opendkim -n je odbio konfiguraciju")
 
     monkeypatch.setattr(dkim, "check_config", edit_then_fail)
-    with pytest.raises(dkim.OpenDkimConfigError, match="VRAĆANJE NIJE USPJELO.*nije uklonjena"):
+    with pytest.raises(dkim.OpenDkimConfigError) as raised:
         apply_both(opendkim_host["conf"], unbound_path, tmp_path / "backups")
+    message = str(raised.value)
+    assert "VRAĆANJE NIJE USPJELO" in message and "Ostali koraci vraćanja su uspjeli" in message
+    assert f"Ručno: datoteku {unbound_path} stvorio je ovaj postupak" in message
+    assert "nema sigurnosne kopije" in message and "pregledajte je i uklonite ručno ako je višak." in message
+    assert "opendkim.conf iz sigurnosne kopije" not in message           # that one was restored
     assert unbound_path.read_text(encoding="utf-8") == "edited meanwhile\n"
     assert opendkim_host["conf"].read_text(encoding="utf-8") == CONF       # the other steps still ran
     assert opendkim_host["restored"] == [("inactive", "disabled")]

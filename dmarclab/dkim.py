@@ -556,3 +556,78 @@ def _same_record(published: str, local_record: str) -> bool:
         return normalize_public_record(published) == local_record
     except DkimKeyError:
         return False
+
+
+# --------------------------------------------------------------------------
+# Key lookup through OpenDKIM itself (opendkim-testkey)
+# --------------------------------------------------------------------------
+# A Python DNS query straight to BIND cannot see problems inside OpenDKIM's
+# own resolver (such as libunbound's built-in "test." zone), so the decisive
+# check asks opendkim-testkey, which reads the same Nameservers and
+# ResolverConfiguration as the service. OpenDKIM reads the private key; this
+# module only passes its path.
+
+TESTKEY_TIMEOUT = 30
+
+
+def run_key_lookup(cfg: LabConfig, role: str, config_path: Path) -> str:
+    """Let opendkim-testkey fetch <selector>._domainkey.<domain> with `config_path`.
+
+    The Sender also checks that the private key matches the published key
+    (-k); the Receiver, which has no key, only checks that the record can be
+    fetched and parsed. Returns a short result, raises DkimKeyError otherwise.
+    """
+    domain = cfg.vms["sender"].domain
+    assert domain is not None
+    name = f"{dns_records.dkim_record_owner(cfg)}.{domain}"
+    args = ["opendkim-testkey", "-x", config_path.as_posix(), "-d", domain, "-s", cfg.dkim_selector, "-vvv"]
+    if role == "sender":
+        args += ["-k", f"{KEY_DIR.as_posix()}/{cfg.dkim_selector}.private"]
+    result = system.run(args, timeout=TESTKEY_TIMEOUT)
+    output = (result.stdout + result.stderr).strip()
+    if result.returncode != 0:
+        hint = ""
+        if "record not found" in output:
+            hint = (f"\nOpenDKIM ne vidi {name}. Ako dig prema BIND-u zapis vraća, provjerite "
+                    f"ResolverConfiguration i {UNBOUND_CONFIG_PATH.as_posix()} "
+                    f"(local-zone: \"{UNBOUND_ZONE}.\" nodefault).")
+        raise DkimKeyError(f"opendkim-testkey nije uspio dohvatiti ključ {name}:\n{output}{hint}")
+    if "key OK" in output:
+        return "key OK"
+    if "key not secure" in output:
+        return "key not secure (zapis nije zaštićen DNSSEC-om; u laboratoriju očekivano)"
+    return "provjera je prošla"
+
+
+def check_candidate_key_lookup(cfg: LabConfig, role: str, change: ConfigChange, unbound: ConfigChange) -> str:
+    """Run run_key_lookup() on the NEW opendkim.conf and Unbound file before anything is written.
+
+    Both candidates go into a temporary folder that is readable by everyone
+    (folder 755, files 644): opendkim-testkey may switch to the configured
+    UserID (opendkim) and must still be able to read them. They hold no
+    secret: only option values and the path of the private key.
+    """
+    with tempfile.TemporaryDirectory(prefix="dmarclab-dkim-") as tmp:
+        folder = Path(tmp)
+        os.chmod(folder, 0o755)
+        unbound_file = folder / UNBOUND_CONFIG_PATH.name
+        config_file = folder / CONFIG_PATH.name
+        _write_readable(unbound_file, unbound.new_text)
+        _write_readable(config_file, _point_resolver_to(change.new_text, unbound_file))
+        return run_key_lookup(cfg, role, config_file)
+
+
+def _write_readable(path: Path, text: str) -> None:
+    path.write_text(text, encoding="utf-8", newline="\n")
+    os.chmod(path, 0o644)
+
+
+def _point_resolver_to(text: str, unbound_file: Path) -> str:
+    """Return opendkim.conf text whose single active ResolverConfiguration names `unbound_file`."""
+    lines = text.splitlines(keepends=True)
+    hits = [i for i, line in enumerate(lines) if _option_name(line) == "resolverconfiguration"]
+    if len(hits) != 1:
+        raise OpenDkimConfigError("Nova konfiguracija mora imati točno jednu opciju ResolverConfiguration.")
+    ending = "\n" if lines[hits[0]].endswith("\n") else ""
+    lines[hits[0]] = f"ResolverConfiguration {unbound_file.as_posix()}{ending}"
+    return "".join(lines)

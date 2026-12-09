@@ -490,3 +490,67 @@ def test_signing_is_refused_until_key_and_dns_match(sender_key, problem, message
         sender_key["served"] = dns_records_found(f"v=DKIM1; k=rsa; p={KEY[:-8]}AAAAAAAA")
     with pytest.raises(DkimKeyError, match=message):
         dkim.check_sender_key_ready(load_config(DEFAULT_CONFIG_PATH))
+
+
+# --- Key lookup through opendkim-testkey: the command is replaced by a stand-in ---
+
+@pytest.fixture
+def testkey(monkeypatch):
+    """Record each opendkim-testkey call and what it could read from the files it was given."""
+    state = {"returncode": 0, "output": "key OK\n", "calls": []}
+
+    def fake_run(args, timeout=15):
+        assert args[0] == "opendkim-testkey"
+        config = Path(args[args.index("-x") + 1])
+        call = {"args": args, "config": config.read_text(encoding="utf-8")}
+        resolver = [line.split(None, 1)[1] for line in call["config"].splitlines()
+                    if line.startswith("ResolverConfiguration")]
+        call["unbound"] = Path(resolver[0]).read_text(encoding="utf-8") if resolver else None
+        if sys.platform != "win32":
+            call["modes"] = [stat.S_IMODE(p.stat().st_mode) for p in (config.parent, config, Path(resolver[0]))]
+        state["calls"].append(call)
+        return system.CommandResult(tuple(args), state["returncode"], state["output"], "")
+
+    monkeypatch.setattr(system, "run", fake_run)
+    return state
+
+
+def candidate(role):
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    settings = dkim.opendkim_settings(cfg, role)
+    change = dkim.ConfigChange(Path("/etc/opendkim.conf"), CONF, dkim.set_config_keys(CONF, settings, NOTE))
+    unbound = dkim.ConfigChange(Path("/etc/opendkim-unbound.conf"), "", UNBOUND_BLOCK, exists=False)
+    return cfg, change, unbound
+
+
+def test_sender_candidate_is_checked_with_its_key_before_anything_is_written(testkey):
+    cfg, change, unbound = candidate("sender")
+    assert dkim.check_candidate_key_lookup(cfg, "sender", change, unbound) == "key OK"
+    call = testkey["calls"][0]
+    assert call["args"][-2:] == ["-k", "/etc/dkimkeys/mail.private"]
+    assert call["args"][3:7] == ["-d", "tvrtka.test", "-s", "mail"]
+    assert "Mode s" in call["config"] and "/etc/opendkim-unbound.conf" not in call["config"]
+    assert call["unbound"] == UNBOUND_BLOCK                                   # the NEW Unbound file
+    assert not Path(call["args"][2]).exists()                                 # temporary folder removed
+    if sys.platform != "win32":
+        assert call["modes"] == [0o755, 0o644, 0o644]                         # readable after UserID opendkim
+
+
+def test_receiver_checks_the_record_without_a_key(testkey):
+    cfg, change, unbound = candidate("receiver")
+    testkey["output"] = "key not secure\n"
+    assert "očekivano" in dkim.check_candidate_key_lookup(cfg, "receiver", change, unbound)
+    assert "-k" not in testkey["calls"][0]["args"] and "Mode v" in testkey["calls"][0]["config"]
+
+
+def test_record_not_found_points_to_the_unbound_fix(testkey):
+    cfg, change, unbound = candidate("sender")
+    testkey["returncode"], testkey["output"] = 1, "'mail._domainkey.tvrtka.test' record not found\n"
+    with pytest.raises(DkimKeyError, match=r"(?s)record not found.*local-zone: \"test\.\" nodefault"):
+        dkim.check_candidate_key_lookup(cfg, "sender", change, unbound)
+
+
+@pytest.mark.parametrize("text", [CONF, CONF + "ResolverConfiguration /a\nResolverConfiguration /b\n"])
+def test_candidate_needs_exactly_one_resolver_configuration(text):
+    with pytest.raises(dkim.OpenDkimConfigError, match="točno jednu opciju ResolverConfiguration"):
+        dkim._point_resolver_to(text, Path("/tmp/x.conf"))

@@ -241,6 +241,20 @@ def test_dkim_configure_no_change_only_when_file_and_service_are_ready(opendkim_
     assert "bit će pokrenut" in capsys.readouterr().out and len(opendkim_vm["applied"]) == 1
 
 
+def test_dkim_configure_no_change_but_the_key_lookup_fails(opendkim_vm, monkeypatch, capsys):
+    opendkim_vm["changed"], opendkim_vm["unbound"] = False, "ready"
+    opendkim_vm["service"] = ("active", "enabled")
+
+    def not_found(cfg, role, path):
+        raise cli.dkim.DkimKeyError("opendkim-testkey nije uspio dohvatiti ključ mail._domainkey.tvrtka.test")
+
+    monkeypatch.setattr(cli.dkim, "run_key_lookup", not_found)
+    assert cli.main(["dkim", "configure", "--apply"]) == cli.EXIT_ERROR
+    captured = capsys.readouterr()
+    assert "opendkim-testkey nije uspio" in captured.err and "Nema promjene" not in captured.out
+    assert opendkim_vm["applied"] == []                           # nothing is rewritten or restarted
+
+
 def test_dkim_configure_refuses_on_the_tester(monkeypatch, capsys):
     def refuse(cfg, *roles):
         raise LabRestrictionError("samo na jednom od strojeva 'sender', 'receiver'")

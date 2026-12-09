@@ -3,6 +3,7 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import sys
 from pathlib import Path
 
@@ -663,6 +664,56 @@ def test_live_lookup_runs_last_and_a_failure_undoes_everything(opendkim_host, tm
                                    unbound=dkim.plan_unbound_config(unbound_path), verify=lookup_fails)
     assert seen == [("wait 127.0.0.1:8891", True)]            # after the restart, with both files live
     assert not unbound_path.exists() and opendkim_host["conf"].read_text(encoding="utf-8") == CONF
+    assert opendkim_host["restored"] == [("inactive", "disabled")]
+
+
+def test_testkey_timeout_is_a_command_error(monkeypatch):
+    def hang(args, **kwargs):
+        raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+
+    monkeypatch.setattr(system.subprocess, "run", hang)
+    with pytest.raises(system.CommandError, match=r"opendkim-testkey .* nije završila unutar 30 s"):
+        dkim.run_key_lookup(load_config(DEFAULT_CONFIG_PATH), "receiver", Path("/etc/opendkim.conf"))
+
+
+def test_testkey_timeout_after_restart_undoes_everything(opendkim_host, tmp_path, monkeypatch):
+    unbound_path = tmp_path / "opendkim-unbound.conf"
+    host_run = system.run
+
+    def run(args, timeout=15):
+        if args[0] == "opendkim-testkey":
+            assert timeout == dkim.TESTKEY_TIMEOUT
+            raise system.CommandError(f"Naredba '{' '.join(args)}' nije završila unutar {timeout} s.")
+        return host_run(args, timeout)
+
+    monkeypatch.setattr(system, "run", run)
+    cfg, conf = load_config(DEFAULT_CONFIG_PATH), opendkim_host["conf"]
+    with pytest.raises(dkim.OpenDkimConfigError, match=r"je uklonjena.*nije završila unutar 30 s"):
+        dkim.apply_opendkim_config(receiver_change(conf), tmp_path / "backups", 1, 0,
+                                   unbound=dkim.plan_unbound_config(unbound_path),
+                                   verify=lambda: dkim.run_key_lookup(cfg, "receiver", conf))
+    assert not unbound_path.exists() and conf.read_text(encoding="utf-8") == CONF
+    assert opendkim_host["restored"] == [("inactive", "disabled")]
+
+
+def test_rollback_continues_when_opendkim_conf_cannot_be_restored(opendkim_host, tmp_path, monkeypatch):
+    unbound_path, conf = tmp_path / "opendkim-unbound.conf", opendkim_host["conf"]
+    real_write = system.write_in_place
+
+    def write(path, content):
+        if path == conf and content == CONF.encode("utf-8"):               # only the restore fails
+            raise PermissionError(13, "Permission denied")
+        real_write(path, content)
+
+    monkeypatch.setattr(system, "write_in_place", write)
+    opendkim_host["fail"].add("systemctl restart")
+    with pytest.raises(dkim.OpenDkimConfigError) as raised:
+        apply_both(conf, unbound_path, tmp_path / "backups")
+    message = str(raised.value)
+    assert "VRAĆANJE NIJE USPJELO (" in message and "Permission denied" in message
+    assert f"Ručno: vratite {conf} iz sigurnosne kopije" in message
+    assert str(unbound_path) not in message                                # removed: nothing to do there
+    assert not unbound_path.exists()                                       # the later steps still ran
     assert opendkim_host["restored"] == [("inactive", "disabled")]
 
 

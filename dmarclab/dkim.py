@@ -373,8 +373,20 @@ OPENDKIM_SOCKET = f"inet:{MILTER_PORT}@127.0.0.1"
 TRUST_ANCHOR_NOTE = "disabled by dmarclab: the isolated lab has no DNSSEC and cannot reach the DNS root"
 
 
-def opendkim_settings(cfg: LabConfig, role: str) -> dict[str, str | None]:
-    """opendkim.conf options for the Sender (sign only) or the Receiver (verify only)."""
+# Receiver only, after the S7 baseline: remove incoming Authentication-Results
+# headers that claim to come from the Receiver itself, so that OpenDMARC can
+# trust only what OpenDKIM writes. The effect is proven by S7, not assumed.
+REMOVE_AR_KEYS = ("RemoveARFrom", "RemoveARAll")
+
+
+def opendkim_settings(cfg: LabConfig, role: str, remove_ar: bool = False) -> dict[str, str | None]:
+    """opendkim.conf options for the Sender (sign only) or the Receiver (verify only).
+
+    With `remove_ar` the Receiver also gets RemoveARFrom <its hostname> and
+    RemoveARAll yes (forged Authentication-Results protection, S7).
+    """
+    if remove_ar and role != "receiver":
+        raise OpenDkimConfigError("Uklanjanje Authentication-Results zaglavlja postavlja se samo na Receiveru.")
     common: dict[str, str | None] = {
         "Socket": OPENDKIM_SOCKET,
         # OpenDKIM resolves DNS with its own libunbound. Nameservers only ADDS
@@ -399,7 +411,9 @@ def opendkim_settings(cfg: LabConfig, role: str) -> dict[str, str | None]:
             **resolver,
         }
     if role == "receiver":
-        return {**common, "Mode": "v", "AuthservID": cfg.vms["receiver"].hostname, **resolver}
+        receiver = cfg.vms["receiver"].hostname
+        remove: dict[str, str | None] = {"RemoveARFrom": receiver, "RemoveARAll": "yes"} if remove_ar else {}
+        return {**common, "Mode": "v", "AuthservID": receiver, **remove, **resolver}
     raise OpenDkimConfigError(f"OpenDKIM se konfigurira samo na Senderu i Receiveru, ne na '{role}'.")
 
 
@@ -422,13 +436,25 @@ class ConfigChange:
         return not self.exists or self.old_text != self.new_text
 
 
-def plan_opendkim_config(cfg: LabConfig, role: str, path: Path = CONFIG_PATH) -> ConfigChange:
-    """Compute the new opendkim.conf for this role without writing anything."""
+def plan_opendkim_config(cfg: LabConfig, role: str, path: Path = CONFIG_PATH, remove_ar: bool = False) -> ConfigChange:
+    """Compute the new opendkim.conf for this role without writing anything.
+
+    Once the Authentication-Results protection is in the file, a later run
+    without `remove_ar` keeps it (it is never dropped silently).
+    """
     try:
         old_text = path.read_text(encoding="utf-8")
     except OSError as exc:
         raise OpenDkimConfigError(f"Datoteku {path} nije moguće pročitati: {exc}") from None
-    return ConfigChange(path, old_text, set_config_keys(old_text, opendkim_settings(cfg, role), TRUST_ANCHOR_NOTE))
+    remove_ar = remove_ar or (role == "receiver" and remove_ar_active(old_text))
+    settings = opendkim_settings(cfg, role, remove_ar)
+    return ConfigChange(path, old_text, set_config_keys(old_text, settings, TRUST_ANCHOR_NOTE))
+
+
+def remove_ar_active(text: str) -> bool:
+    """Is RemoveARFrom or RemoveARAll set (not commented out) in this opendkim.conf text?"""
+    names = {key.lower() for key in REMOVE_AR_KEYS}
+    return any(_option_name(line) in names for line in text.splitlines())
 
 
 def plan_unbound_config(path: Path = UNBOUND_CONFIG_PATH) -> ConfigChange:

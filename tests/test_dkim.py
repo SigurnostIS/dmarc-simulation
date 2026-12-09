@@ -416,6 +416,37 @@ def test_resolver_configuration_added_by_hand_in_the_block_is_not_changed(role):
     assert dkim.set_config_keys(before_fix, settings, NOTE) == by_hand      # a fresh VM gets the same line
 
 
+
+def test_receiver_remove_ar_settings_come_before_the_resolver_line():
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    settings = dkim.opendkim_settings(cfg, "receiver", remove_ar=True)
+    assert settings["RemoveARFrom"] == "mail.primatelj.test" and settings["RemoveARAll"] == "yes"
+    assert list(settings)[-3:] == ["RemoveARFrom", "RemoveARAll", "ResolverConfiguration"]
+    assert "RemoveARFrom" not in dkim.opendkim_settings(cfg, "receiver")
+    with pytest.raises(dkim.OpenDkimConfigError, match="samo na Receiveru"):
+        dkim.opendkim_settings(cfg, "sender", remove_ar=True)
+
+
+def test_remove_ar_protection_is_kept_once_it_is_in_the_file(tmp_path):
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    conf = tmp_path / "opendkim.conf"
+    conf.write_text(CONF, encoding="utf-8", newline="\n")
+    without = dkim.plan_opendkim_config(cfg, "receiver", conf)
+    assert not dkim.remove_ar_active(without.new_text)
+    protected = dkim.plan_opendkim_config(cfg, "receiver", conf, remove_ar=True)
+    assert protected.new_text.count("RemoveARFrom mail.primatelj.test\n") == 1
+    assert "RemoveARAll yes\nResolverConfiguration /etc/opendkim-unbound.conf\n# END dmarclab dkim" in protected.new_text
+
+    conf.write_text(protected.new_text, encoding="utf-8", newline="\n")
+    again = dkim.plan_opendkim_config(cfg, "receiver", conf)            # a later run without the option
+    assert not again.changed and dkim.remove_ar_active(again.new_text)
+    assert not dkim.plan_opendkim_config(cfg, "receiver", conf, remove_ar=True).changed
+
+
+def test_commented_remove_ar_does_not_count_as_active():
+    assert not dkim.remove_ar_active("#RemoveARAll yes\n# RemoveARFrom x\n")
+    assert dkim.remove_ar_active("removearall yes\n")
+
 # --- Applying opendkim.conf: opendkim -n, systemctl and the milter port are replaced ---
 
 @pytest.fixture

@@ -229,6 +229,51 @@ def test_unsafe_config_edits_are_refused(text, settings, message):
         dkim.set_config_keys(text, settings, NOTE)
 
 
+# --- /etc/opendkim-unbound.conf: turning off libunbound's built-in "test." zone ---
+
+UNBOUND_BY_HAND = 'server:\n    local-zone: "test." nodefault\n'     # as fixed by hand on both VMs
+UNBOUND_BLOCK = ('# BEGIN dmarclab dkim (managed by dmarclab, do not edit by hand)\n'
+                 'server:\nlocal-zone: "test." nodefault\n# END dmarclab dkim\n')
+
+
+def test_unbound_file_fixed_by_hand_is_left_as_it_is():
+    assert dkim.unbound_config_text(UNBOUND_BY_HAND) == UNBOUND_BY_HAND
+    assert dkim.unbound_config_text('server:\n  local-zone: test nodefault  # lab\n').count("local-zone") == 1
+
+
+def test_missing_setting_goes_into_the_block_and_other_lines_stay():
+    assert dkim.unbound_config_text("") == UNBOUND_BLOCK                     # new file: no leading blank line
+    other = "server:\n    verbosity: 1\n"
+    edited = dkim.unbound_config_text(other)
+    assert edited == other + "\n" + UNBOUND_BLOCK
+    assert dkim.unbound_config_text(edited) == edited                        # idempotent
+    wrong_block = UNBOUND_BLOCK.replace("nodefault", "static")
+    assert dkim.unbound_config_text(wrong_block) == UNBOUND_BLOCK            # our own block is corrected
+
+
+@pytest.mark.parametrize(("text", "message"), [
+    ('server:\n    local-zone: "test." static\n', "Uredite ručno"),
+    ('forward-zone:\n    local-zone: "test." nodefault\n', r"odjeljak forward-zone:"),
+    (UNBOUND_BY_HAND + '    local-zone: "test." nodefault\n', "više puta"),
+    (UNBOUND_BY_HAND + "\n" + UNBOUND_BLOCK, "i ručno i u bloku"),
+    (UNBOUND_BY_HAND + "# BEGIN dmarclab dkim\n", "Oznake bloka"),
+])
+def test_conflicting_unbound_settings_are_refused(text, message):
+    with pytest.raises(dkim.OpenDkimConfigError, match=message):
+        dkim.unbound_config_text(text)
+
+
+def test_unbound_plan_creates_a_missing_file_and_never_writes(tmp_path):
+    path = tmp_path / "opendkim-unbound.conf"
+    change = dkim.plan_unbound_config(path)
+    assert not change.exists and change.changed and change.new_text == UNBOUND_BLOCK
+    assert not path.exists()
+
+    path.write_text(UNBOUND_BY_HAND, encoding="utf-8", newline="\n")
+    change = dkim.plan_unbound_config(path)
+    assert change.exists and not change.changed
+
+
 def test_sender_signs_only_its_own_mail_and_receiver_only_verifies():
     cfg = load_config(DEFAULT_CONFIG_PATH)
     sender = dkim.opendkim_settings(cfg, "sender")

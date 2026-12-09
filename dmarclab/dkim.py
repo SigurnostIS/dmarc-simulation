@@ -289,6 +289,63 @@ def _block_line_numbers(lines: list[str]) -> set[int]:
 
 
 # --------------------------------------------------------------------------
+# Unbound configuration for OpenDKIM's own resolver
+# --------------------------------------------------------------------------
+# Ubuntu's OpenDKIM is built with USE_UNBOUND. libunbound serves "test." as a
+# built-in local zone (RFC 6761) and answers NXDOMAIN for every name below it
+# without asking BIND, so OpenDKIM reports "record not found" for
+# mail._domainkey.tvrtka.test. "nodefault" turns off only that built-in zone.
+
+UNBOUND_CONFIG_PATH = Path("/etc/opendkim-unbound.conf")
+UNBOUND_ZONE = "test"
+UNBOUND_RECORDS = ["server:", f'local-zone: "{UNBOUND_ZONE}." nodefault']
+_CLAUSE_RE = re.compile(r"^([a-z][a-z0-9-]*):$", re.IGNORECASE)
+_LOCAL_ZONE_RE = re.compile(r'^local-zone:\s*"?([^"\s]+?)\.?"?\s+(\S+)$', re.IGNORECASE)
+
+
+def unbound_config_text(text: str) -> str:
+    """Make sure the Unbound file turns off the built-in "test." zone; return the new text.
+
+    A hand-written `local-zone: "test." nodefault` in a server: clause is
+    accepted as it is (nothing changes). Any other type for "test.", a
+    duplicate, or the line in another clause is refused instead of guessed.
+    Otherwise the setting is kept in the '# BEGIN dmarclab dkim' block.
+    """
+    lines = text.splitlines(keepends=True)
+    inside = _block_line_numbers(lines)
+    clause = None
+    manual: list[str] = []
+    for index, line in enumerate(lines):
+        content = line.split("#", 1)[0].strip()
+        if not content:
+            continue
+        header = _CLAUSE_RE.match(content)
+        if header:
+            clause = header.group(1).lower()
+            continue
+        zone = _LOCAL_ZONE_RE.match(content)
+        if index in inside or zone is None or zone.group(1).lower() != UNBOUND_ZONE:
+            continue
+        if clause != "server" or zone.group(2).lower() != "nodefault":
+            raise OpenDkimConfigError(
+                f"U Unbound konfiguraciji već postoji '{content}' (odjeljak {clause}:); "
+                f"potreban je 'local-zone: \"{UNBOUND_ZONE}.\" nodefault' u odjeljku server:. Uredite ručno."
+            )
+        manual.append(content)
+
+    if len(manual) > 1:
+        raise OpenDkimConfigError(f"local-zone \"{UNBOUND_ZONE}.\" postavljen je više puta; uklonite višak ručno.")
+    if manual:
+        if inside:
+            raise OpenDkimConfigError(
+                f"local-zone \"{UNBOUND_ZONE}.\" postavljen je i ručno i u bloku dmarclab; uklonite jedno od toga."
+            )
+        return text
+    new_text = dns_records.set_managed_block(text, CONFIG_BLOCK, UNBOUND_RECORDS, None, comment="#")
+    return new_text.lstrip("\n") if not text.strip() else new_text
+
+
+# --------------------------------------------------------------------------
 # OpenDKIM settings for each mail server role
 # --------------------------------------------------------------------------
 
@@ -337,10 +394,11 @@ class ConfigChange:
     path: Path
     old_text: str
     new_text: str
+    exists: bool = True          # False: the file is new and will be created
 
     @property
     def changed(self) -> bool:
-        return self.old_text != self.new_text
+        return not self.exists or self.old_text != self.new_text
 
 
 def plan_opendkim_config(cfg: LabConfig, role: str, path: Path = CONFIG_PATH) -> ConfigChange:
@@ -350,6 +408,17 @@ def plan_opendkim_config(cfg: LabConfig, role: str, path: Path = CONFIG_PATH) ->
     except OSError as exc:
         raise OpenDkimConfigError(f"Datoteku {path} nije moguće pročitati: {exc}") from None
     return ConfigChange(path, old_text, set_config_keys(old_text, opendkim_settings(cfg, role), TRUST_ANCHOR_NOTE))
+
+
+def plan_unbound_config(path: Path = UNBOUND_CONFIG_PATH) -> ConfigChange:
+    """Compute the Unbound file for OpenDKIM (a missing file is to be created) without writing."""
+    try:
+        old_text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return ConfigChange(path, "", unbound_config_text(""), exists=False)
+    except OSError as exc:
+        raise OpenDkimConfigError(f"Datoteku {path} nije moguće pročitati: {exc}") from None
+    return ConfigChange(path, old_text, unbound_config_text(old_text))
 
 
 def check_config(path: Path) -> None:

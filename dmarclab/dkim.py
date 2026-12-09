@@ -244,17 +244,20 @@ class OpenDkimConfigError(DmarcLabError):
     """opendkim.conf cannot be edited safely."""
 
 
-def set_config_keys(text: str, settings: dict[str, str | None], disabled_note: str) -> str:
-    """Set OpenDKIM options and return the new configuration text.
+def set_config_keys(
+    text: str, settings: dict[str, str | None], disabled_note: str, block: str = CONFIG_BLOCK
+) -> str:
+    """Set milter options ("Key value" lines) and return the new configuration text.
 
-    An option that is already active outside the dmarclab block is changed in
-    place; a missing one is added to the '# BEGIN dmarclab dkim' block. A value
+    An option that is already active outside the '# BEGIN dmarclab <block>'
+    block is changed in place; a missing one is added to that block. A value
     of None disables an active option by commenting it out, with
     `disabled_note` as the reason. Options that are active more than once are
-    refused, so OpenDKIM never sees two different values.
+    refused, so the milter never sees two different values. `block` defaults
+    to the OpenDKIM block; opendmarc.conf uses its own "dmarc" block.
     """
     lines = text.splitlines(keepends=True)
-    inside = _block_line_numbers(lines)
+    inside = _block_line_numbers(lines, block)
     block_records: list[str] = []
 
     for key, value in settings.items():
@@ -280,7 +283,7 @@ def set_config_keys(text: str, settings: dict[str, str | None], disabled_note: s
         elif match.group(2) != value:
             lines[index] = f"{match.group(1)}{value}{ending}"
 
-    return dns_records.set_managed_block("".join(lines), CONFIG_BLOCK, block_records, None, comment="#")
+    return dns_records.set_managed_block("".join(lines), block, block_records, None, comment="#")
 
 
 def _option_name(line: str) -> str | None:
@@ -290,14 +293,14 @@ def _option_name(line: str) -> str | None:
     return stripped.split(None, 1)[0].lower()
 
 
-def _block_line_numbers(lines: list[str]) -> set[int]:
-    begins = [i for i, line in enumerate(lines) if line.startswith(f"# BEGIN dmarclab {CONFIG_BLOCK}")]
-    ends = [i for i, line in enumerate(lines) if line.startswith(f"# END dmarclab {CONFIG_BLOCK}")]
+def _block_line_numbers(lines: list[str], block: str = CONFIG_BLOCK) -> set[int]:
+    begins = [i for i, line in enumerate(lines) if line.startswith(f"# BEGIN dmarclab {block}")]
+    ends = [i for i, line in enumerate(lines) if line.startswith(f"# END dmarclab {block}")]
     if not begins and not ends:
         return set()
     if len(begins) == 1 and len(ends) == 1 and begins[0] < ends[0]:
         return set(range(begins[0], ends[0] + 1))
-    raise OpenDkimConfigError(f"Oznake bloka 'dmarclab {CONFIG_BLOCK}' nisu ispravne (nedostaju ili su udvostručene).")
+    raise OpenDkimConfigError(f"Oznake bloka 'dmarclab {block}' nisu ispravne (nedostaju ili su udvostručene).")
 
 
 # --------------------------------------------------------------------------

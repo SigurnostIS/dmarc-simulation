@@ -16,6 +16,7 @@ import shutil
 import stat
 import tempfile
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
 from . import dns_records, system
@@ -442,33 +443,86 @@ def validate_candidate(change: ConfigChange) -> None:
         check_config(candidate)
 
 
-def apply_opendkim_config(change: ConfigChange, backup_root: Path, attempts: int = 10, delay: float = 1.0) -> Path:
+UNBOUND_FILE_MODE = 0o644      # root:root; OpenDKIM reads it after dropping to UserID opendkim
+
+
+def apply_opendkim_config(
+    change: ConfigChange,
+    backup_root: Path,
+    attempts: int = 10,
+    delay: float = 1.0,
+    unbound: ConfigChange | None = None,
+) -> Path:
     """Back up, write, check, enable + restart and wait for the milter; undo everything on failure.
 
-    On failure the file is restored and the service returns to the state it
-    had before (for the lab: stopped and disabled). Returns the backup path.
+    `unbound` is the plan for /etc/opendkim-unbound.conf: an existing file is
+    backed up and changed in place, a missing one is created. Both backups go
+    into the same <backup_root>/<UTC time>/ folder. On failure every file is
+    restored, a file created by THIS run is removed (never one that existed
+    before), and the service returns to the state it had before. Returns the
+    backup path of opendkim.conf.
     """
     active, enabled = system.service_state(SERVICE)
-    backup = system.backup_file(change.path, backup_root)
+    now = datetime.now(timezone.utc)
+    backup = system.backup_file(change.path, backup_root, now)
+    unbound_backup: Path | None = None
+    if unbound is not None and unbound.exists and unbound.changed:
+        unbound_backup = system.backup_file(unbound.path, backup_root, now)
+    created: system.CreatedFile | None = None
     try:
+        if unbound is not None and unbound.changed:
+            content = unbound.new_text.encode("utf-8")
+            if unbound.exists:
+                system.write_in_place(unbound.path, content)
+            else:
+                created = system.create_file(unbound.path, content, UNBOUND_FILE_MODE)
         system.write_in_place(change.path, change.new_text.encode("utf-8"))
         check_config(change.path)
         system.enable_and_restart(SERVICE)
         system.wait_for_port("127.0.0.1", MILTER_PORT, attempts, delay)
     except (DmarcLabError, OSError) as exc:
-        try:
-            system.write_in_place(change.path, backup.read_bytes())
-            system.restore_service(SERVICE, active, enabled)
-        except (DmarcLabError, OSError) as restore_exc:
+        failures = _undo_opendkim_apply(change, backup, unbound, unbound_backup, created, active, enabled)
+        if failures:
+            copies = ", ".join(str(path) for path in (backup, unbound_backup) if path is not None)
             raise OpenDkimConfigError(
-                f"Izmjena nije uspjela ({exc}) i VRAĆANJE NIJE USPJELO ({restore_exc}). "
-                f"Ručno vratite {change.path} iz sigurnosne kopije {backup}."
+                f"Izmjena nije uspjela ({exc}) i VRAĆANJE NIJE USPJELO ({'; '.join(failures)}). "
+                f"Ručno vratite datoteke iz sigurnosne kopije: {copies}."
             ) from None
+        restored = f"{change.path} je vraćen iz {backup}"
+        if unbound_backup is not None:
+            restored += f", {unbound.path} iz {unbound_backup}"
+        if created is not None:
+            restored += f", novostvorena datoteka {created.path} je uklonjena"
         raise OpenDkimConfigError(
-            f"Izmjena nije uspjela; {change.path} je vraćen iz {backup}, a servis {SERVICE} "
+            f"Izmjena nije uspjela; {restored}, a servis {SERVICE} "
             f"u prethodno stanje ({active}, {enabled}). Razlog: {exc}"
         ) from None
     return backup
+
+
+def _undo_opendkim_apply(
+    change: ConfigChange,
+    backup: Path,
+    unbound: ConfigChange | None,
+    unbound_backup: Path | None,
+    created: system.CreatedFile | None,
+    active: str,
+    enabled: str,
+) -> list[str]:
+    """Try every restore step, even after one fails; return what could not be undone."""
+    steps = [lambda: system.write_in_place(change.path, backup.read_bytes())]
+    if unbound is not None and unbound_backup is not None:
+        steps.append(lambda: system.write_in_place(unbound.path, unbound_backup.read_bytes()))
+    if created is not None:
+        steps.append(lambda: system.remove_created_file(created))
+    steps.append(lambda: system.restore_service(SERVICE, active, enabled))
+    failures = []
+    for step in steps:
+        try:
+            step()
+        except (DmarcLabError, OSError) as exc:
+            failures.append(str(exc))
+    return failures
 
 
 def check_sender_key_ready(cfg: LabConfig) -> str:

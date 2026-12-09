@@ -1,6 +1,8 @@
 import base64
 import os
 import shutil
+import stat
+import sys
 from pathlib import Path
 
 import pytest
@@ -370,6 +372,84 @@ def test_failed_restore_points_to_the_backup(opendkim_host, tmp_path):
     opendkim_host["fail"].update({"systemctl restart", "systemctl stop"})
     with pytest.raises(dkim.OpenDkimConfigError, match="VRAĆANJE NIJE USPJELO.*sigurnosne kopije"):
         dkim.apply_opendkim_config(receiver_change(opendkim_host["conf"]), tmp_path / "backups", 1, 0)
+
+
+# --- Applying opendkim.conf together with /etc/opendkim-unbound.conf ---
+
+def apply_both(conf, unbound_path, backups):
+    unbound = dkim.plan_unbound_config(unbound_path)
+    return dkim.apply_opendkim_config(receiver_change(conf), backups, 1, 0, unbound=unbound)
+
+
+def test_missing_unbound_file_is_created_without_a_backup(opendkim_host, tmp_path):
+    unbound_path = tmp_path / "opendkim-unbound.conf"
+    backup = apply_both(opendkim_host["conf"], unbound_path, tmp_path / "backups")
+    assert unbound_path.read_text(encoding="utf-8") == UNBOUND_BLOCK
+    assert sorted(p.name for p in backup.parent.iterdir()) == ["opendkim.conf"]
+    if sys.platform != "win32":
+        assert stat.S_IMODE(unbound_path.stat().st_mode) == 0o644
+
+
+def test_existing_unbound_file_is_backed_up_next_to_opendkim_conf(opendkim_host, tmp_path):
+    unbound_path = tmp_path / "opendkim-unbound.conf"
+    unbound_path.write_text("server:\n    verbosity: 1\n", encoding="utf-8", newline="\n")
+    backup = apply_both(opendkim_host["conf"], unbound_path, tmp_path / "backups")
+    assert unbound_path.read_text(encoding="utf-8").endswith(UNBOUND_BLOCK)
+    assert (backup.parent / "opendkim-unbound.conf").read_text(encoding="utf-8") == "server:\n    verbosity: 1\n"
+
+
+def test_unbound_file_fixed_by_hand_is_neither_backed_up_nor_written(opendkim_host, tmp_path):
+    unbound_path = tmp_path / "opendkim-unbound.conf"
+    unbound_path.write_text(UNBOUND_BY_HAND, encoding="utf-8", newline="\n")
+    before = unbound_path.stat().st_mtime_ns
+    backup = apply_both(opendkim_host["conf"], unbound_path, tmp_path / "backups")
+    assert unbound_path.stat().st_mtime_ns == before
+    assert sorted(p.name for p in backup.parent.iterdir()) == ["opendkim.conf"]
+
+
+def test_rollback_removes_only_the_unbound_file_this_run_created(opendkim_host, tmp_path):
+    unbound_path = tmp_path / "opendkim-unbound.conf"
+    opendkim_host["fail"].add("opendkim -n")
+    with pytest.raises(dkim.OpenDkimConfigError, match="novostvorena datoteka .* je uklonjena"):
+        apply_both(opendkim_host["conf"], unbound_path, tmp_path / "backups")
+    assert not unbound_path.exists()
+    assert opendkim_host["conf"].read_text(encoding="utf-8") == CONF
+
+
+def test_rollback_restores_an_existing_unbound_file(opendkim_host, tmp_path):
+    unbound_path = tmp_path / "opendkim-unbound.conf"
+    unbound_path.write_text("server:\n    verbosity: 1\n", encoding="utf-8", newline="\n")
+    opendkim_host["fail"].add("systemctl restart")
+    with pytest.raises(dkim.OpenDkimConfigError, match="opendkim-unbound.conf iz "):
+        apply_both(opendkim_host["conf"], unbound_path, tmp_path / "backups")
+    assert unbound_path.read_text(encoding="utf-8") == "server:\n    verbosity: 1\n"
+    assert opendkim_host["restored"] == [("inactive", "disabled")]
+
+
+def test_file_that_appeared_after_the_plan_is_never_removed(opendkim_host, tmp_path):
+    unbound_path = tmp_path / "opendkim-unbound.conf"
+    unbound = dkim.plan_unbound_config(unbound_path)                       # planned as missing
+    unbound_path.write_text("someone else's file\n", encoding="utf-8")
+    with pytest.raises(dkim.OpenDkimConfigError, match="Izmjena nije uspjela"):
+        dkim.apply_opendkim_config(receiver_change(opendkim_host["conf"]), tmp_path / "backups", 1, 0,
+                                   unbound=unbound)
+    assert unbound_path.read_text(encoding="utf-8") == "someone else's file\n"
+    assert opendkim_host["conf"].read_text(encoding="utf-8") == CONF
+
+
+def test_created_file_changed_by_someone_else_is_kept_and_reported(opendkim_host, tmp_path, monkeypatch):
+    unbound_path = tmp_path / "opendkim-unbound.conf"
+
+    def edit_then_fail(path):
+        unbound_path.write_text("edited meanwhile\n", encoding="utf-8")
+        raise dkim.OpenDkimConfigError("opendkim -n je odbio konfiguraciju")
+
+    monkeypatch.setattr(dkim, "check_config", edit_then_fail)
+    with pytest.raises(dkim.OpenDkimConfigError, match="VRAĆANJE NIJE USPJELO.*nije uklonjena"):
+        apply_both(opendkim_host["conf"], unbound_path, tmp_path / "backups")
+    assert unbound_path.read_text(encoding="utf-8") == "edited meanwhile\n"
+    assert opendkim_host["conf"].read_text(encoding="utf-8") == CONF       # the other steps still ran
+    assert opendkim_host["restored"] == [("inactive", "disabled")]
 
 
 # --- Sender readiness: key metadata, public record and DNS are replaced by stand-ins ---

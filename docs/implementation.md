@@ -285,6 +285,21 @@ Javni ključ objavljuje se kao `mail._domainkey.tvrtka.test`
   sidrom provjerava DNSSEC lanac od korijenskih poslužitelja. Izolirani
   laboratorij nema DNSSEC ni pristup korijenu, pa bi odgovori mogli biti
   odbačeni. Zato je dodan i `Nameservers 192.168.50.20`.
+- **C2 – `ResolverConfiguration /etc/opendkim-unbound.conf`** (dodano nakon
+  provjere u laboratoriju). Unbound ima ugrađenu lokalnu zonu `test.`
+  (RFC 6761). Za svako ime ispod `.test` sam odgovara NXDOMAIN i upit ne
+  šalje BIND-u, pa je `opendkim-testkey` javljao „record not found“ iako je
+  `dig @192.168.50.20` vraćao zapis. `Nameservers` samo dodaje BIND kao
+  prosljeđivač (uz `127.0.0.53` iz `/etc/resolv.conf`) i to ne mijenja, jer
+  se lokalne zone obrađuju prije prosljeđivanja. Datoteka
+  `/etc/opendkim-unbound.conf` isključuje samo tu ugrađenu zonu:
+  ```
+  server:
+      local-zone: "test." nodefault
+  ```
+  Nije potreban nijedan novi paket, a BIND, ključevi i DNS zapis se ne
+  mijenjaju. Rješenje je prvo ručno potvrđeno na obje VM-ice (`key OK`,
+  `dkim=pass (2048-bit key; unprotected)`).
 - **D – socket `inet:8891@127.0.0.1`.** Postfixovi procesi `smtpd` i `cleanup`
   rade u chrootu `/var/spool/postfix` i ne vide zadani socket
   `/run/opendkim/opendkim.sock`. TCP veza na loopback ne treba dodatne
@@ -298,7 +313,18 @@ Receiver dodatno dobiva `AuthservID mail.primatelj.test`, pa naredba
 - `opendkim.conf`: opcije koje već postoje (`Socket`) mijenjaju se na
   mjestu, `TrustAnchorFile` se zakomentira uz napomenu, a nove opcije
   dodaju se u blok `# BEGIN dmarclab dkim` / `# END dmarclab dkim`. Opcija
-  koja je postavljena više puta odbija se.
+  koja je postavljena više puta odbija se. Ručno upisan
+  `ResolverConfiguration` (na kraju bloka) prihvaća se bez izmjene.
+- `/etc/opendkim-unbound.conf`: ako ne postoji, stvara se (`root:root`, 644,
+  nikad preko postojeće datoteke). Ručno upisan
+  `local-zone: "test." nodefault` u odjeljku `server:` prihvaća se bez
+  izmjene; inače se postavka dodaje u blok `# BEGIN dmarclab dkim`. Drugi tip
+  zone `test.`, postavka u drugom odjeljku ili udvostručena postavka odbijaju
+  se uz poruku da se datoteka uredi ručno.
+- Prije upisa OpenDKIM sam provjerava novu konfiguraciju: `opendkim -n` i
+  `opendkim-testkey -x` nad privremenim kopijama obje datoteke. Privremena
+  mapa ima dozvole 755, a datoteke 644, jer OpenDKIM može prijeći na
+  korisnika `opendkim` (`UserID`). U kopijama nema tajni, samo putanja ključa.
 - `main.cf` se ne uređuje kao tekst: nova datoteka nastaje naredbom
   `postconf -e` nad privremenom kopijom, prikazuje se kao diff i tek se tada
   zapisuje. Postojeći tuđi milteri nikad se ne zamjenjuju.
@@ -348,16 +374,30 @@ upravljaju servisom.
 5. **Sender** – OpenDKIM pa Postfix (iste naredbe kao u koraku 4).
    `dkim configure` na Senderu odbija rad dok isti javni ključ nije
    objavljen u DNS-u, pa se ništa ne potpisuje prije nego što se može provjeriti.
+   Na obje VM-ice odbija rad i ako `opendkim-testkey` s novom konfiguracijom
+   ne može dohvatiti ključ (Python upit izravno BIND-u ne vidi probleme u
+   OpenDKIM-ovu razrješivaču). Na Senderu `opendkim-testkey` dobiva i `-k`
+   (privatni ključ čita OpenDKIM, ne aplikacija); na Receiveru, koji nema
+   ključ, provjerava samo zapis.
 
 `postfix milter --apply` odbija rad ako OpenDKIM ne sluša na
 `127.0.0.1:8891`, jer bi uz `tempfail` Postfix zadržavao svu poštu.
 
 ### Primjena i vraćanje
 
-- `dkim configure --apply`: sigurnosna kopija `opendkim.conf` →
-  upis → `opendkim -n` → `systemctl enable` i `restart opendkim` → čekanje da
-  OpenDKIM sluša na `127.0.0.1:8891`. Pri grešci se vraća izvorna datoteka i
-  prethodno stanje servisa (u laboratoriju: zaustavljen i onemogućen).
+- `dkim configure --apply`: sigurnosna kopija `opendkim.conf` (i
+  `opendkim-unbound.conf`, ako postoji i mijenja se; obje u istoj mapi) →
+  upis ili stvaranje Unbound datoteke → upis `opendkim.conf` → `opendkim -n`
+  → `systemctl enable` i `restart opendkim` → čekanje da OpenDKIM sluša na
+  `127.0.0.1:8891` → `opendkim-testkey -x /etc/opendkim.conf`. Pri bilo kojoj
+  grešci vraćaju se izvorne datoteke i prethodno stanje servisa (u
+  laboratoriju: zaustavljen i onemogućen).
+- Unbound datoteku koju je stvorio upravo taj postupak vraćanje briše, ali
+  samo ako je to još ista datoteka (isti inode i nepromijenjen sadržaj).
+  Datoteka koja je postojala prije, ili koju je netko u međuvremenu
+  promijenio, nikad se ne briše; u drugom slučaju javlja se
+  „VRAĆANJE NIJE USPJELO“. Svi koraci vraćanja pokušavaju se i kad jedan ne
+  uspije.
 - `postfix milter --apply`: sigurnosna kopija `main.cf` → upis →
   `postfix check` → `postfix reload` → provjera vrijednosti s `postconf`. Pri
   grešci se vraća izvorni `main.cf` i ponovno se učitava Postfix.
@@ -366,6 +406,7 @@ upravljaju servisom.
   vratiti iz navedene kopije:
   ```
   sudo cp <sigurnosna kopija> /etc/opendkim.conf && sudo systemctl restart opendkim
+  sudo cp <sigurnosna kopija> /etc/opendkim-unbound.conf && sudo systemctl restart opendkim
   sudo cp <sigurnosna kopija> /etc/postfix/main.cf && sudo postfix reload
   ```
 

@@ -1,5 +1,6 @@
+from dataclasses import replace
 from datetime import date
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 
@@ -116,6 +117,89 @@ def test_dkim_publish_apply_verifies_the_full_record_name(dkim_receiver, monkeyp
     assert calls == [("mail._domainkey.tvrtka.test", DKIM_VALUE)]
     assert "DKIM zapis je objavljen" in capsys.readouterr().out
 
+
+
+@pytest.fixture
+def dmarc_receiver(monkeypatch, tmp_path):
+    """The confirmed Receiver with a temporary zone; the real lab.toml builds the record."""
+    zone = tmp_path / "db.tvrtka.test"
+    zone.write_text(ZONE, encoding="utf-8", newline="\n")
+    monkeypatch.setattr(system, "require_role", lambda cfg, *roles: cfg.vms[roles[0]])
+    real_plan = dns_records.plan_dmarc_publish
+
+    def plan(cfg, policy, alignment):
+        cfg = replace(cfg, zones={"tvrtka.test": PurePosixPath(str(zone))})
+        return real_plan(cfg, policy, alignment, date(2026, 12, 7))
+
+    monkeypatch.setattr(dns_records, "plan_dmarc_publish", plan)
+    monkeypatch.setattr(dns_records, "validate_candidate", lambda change: None)
+    return zone
+
+
+def test_dmarc_publish_refuses_outside_the_receiver(monkeypatch, capsys):
+    def refuse(cfg, *roles):
+        raise LabRestrictionError("samo na stroju 'receiver'")
+
+    monkeypatch.setattr(system, "require_role", refuse)
+    monkeypatch.setattr(dns_records, "plan_dmarc_publish", lambda *a: pytest.fail("must not plan"))
+    assert cli.main(["dmarc", "publish", "--policy", "none"]) == cli.EXIT_ERROR
+    assert "receiver" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("argv", [
+    ["dmarc", "publish"],                                        # the policy is never implied
+    ["dmarc", "publish", "--policy", "block"],
+    ["dmarc", "publish", "--policy", "none", "--alignment", "x"],
+])
+def test_dmarc_publish_accepts_only_the_allowed_values(argv, capsys):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(argv)
+    assert exc.value.code == 2 and "usage" in capsys.readouterr().err
+
+
+def test_dmarc_publish_dry_run_shows_the_initial_record_and_changes_nothing(dmarc_receiver, monkeypatch, capsys):
+    monkeypatch.setattr(dns_records, "apply_zone_change", lambda *a, **k: pytest.fail("apply must not run"))
+    assert cli.main(["dmarc", "publish", "--policy", "none"]) == cli.EXIT_OK
+    out = capsys.readouterr().out
+    record = "v=DMARC1; p=none; rua=mailto:reports@tvrtka.test; adkim=r; aspf=r"
+    assert f"DMARC zapis (_dmarc.tvrtka.test): {record}" in out
+    assert f'+_dmarc IN TXT "{record}"' in out and "+ 2026120701" in out and "dry-run" in out
+    assert dmarc_receiver.read_text(encoding="utf-8") == ZONE
+
+
+def test_dmarc_publish_apply_verifies_the_full_record_name(dmarc_receiver, monkeypatch, capsys):
+    calls = []
+    monkeypatch.setattr(cli, "_running_as_root", lambda: True)
+    monkeypatch.setattr(system, "confirm", lambda question: True)
+    monkeypatch.setattr(dns_records, "apply_zone_change",
+                        lambda change, backup_root, server, name, value: calls.append((name, value)) or backup)
+    backup = dmarc_receiver.parent / "backup"
+    assert cli.main(["dmarc", "publish", "--policy", "reject", "--alignment", "s", "--apply"]) == cli.EXIT_OK
+    assert calls == [("_dmarc.tvrtka.test",
+                      "v=DMARC1; p=reject; rua=mailto:reports@tvrtka.test; adkim=s; aspf=s")]
+    assert "DMARC zapis je objavljen" in capsys.readouterr().out
+
+
+def test_dmarc_publish_apply_requires_root_and_confirmation(dmarc_receiver, monkeypatch, capsys):
+    monkeypatch.setattr(dns_records, "apply_zone_change", lambda *a, **k: pytest.fail("apply must not run"))
+    monkeypatch.setattr(cli, "_running_as_root", lambda: False)
+    monkeypatch.setattr(system, "confirm", lambda question: pytest.fail("must not ask"))
+    assert cli.main(["dmarc", "publish", "--policy", "none", "--apply"]) == cli.EXIT_ERROR
+    assert "sudo" in capsys.readouterr().err
+
+    monkeypatch.setattr(cli, "_running_as_root", lambda: True)
+    monkeypatch.setattr(system, "confirm", lambda question: False)
+    assert cli.main(["dmarc", "publish", "--policy", "none", "--apply"]) == cli.EXIT_ERROR
+    assert "Odustano" in capsys.readouterr().out
+    assert dmarc_receiver.read_text(encoding="utf-8") == ZONE
+
+
+def test_dmarc_publish_same_policy_again_changes_nothing(dmarc_receiver, capsys):
+    planned = dns_records.plan_dmarc_publish(cli.load_config(cli.DEFAULT_CONFIG_PATH), "quarantine", "r")
+    dmarc_receiver.write_text(planned.new_text, encoding="utf-8", newline="\n")
+    assert cli.main(["dmarc", "publish", "--policy", "quarantine", "--apply"]) == cli.EXIT_OK   # no sudo needed
+    out = capsys.readouterr().out
+    assert "Nema promjene: DMARC zapis je već objavljen" in out and "---" not in out
 
 @pytest.fixture
 def sender_keys(monkeypatch, tmp_path):

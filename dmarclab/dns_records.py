@@ -23,7 +23,7 @@ from enum import Enum
 from pathlib import Path
 
 from . import system
-from .config import DmarcLabError, LabConfig
+from .config import DmarcLabError, LabConfig, check_lab_address
 from .system import ERROR, INFO, OK, StatusLine
 
 RECORD_TYPES = ("A", "AAAA", "MX", "TXT", "PTR", "NS", "SOA", "CNAME")
@@ -113,6 +113,33 @@ def build_spf_record(cfg: LabConfig) -> str:
     lab network. '-all' makes every other sender fail SPF.
     """
     return f"v=spf1 ip4:{cfg.vms['sender'].ip} -all"
+
+
+DMARC_POLICIES = ("none", "quarantine", "reject")
+DMARC_ALIGNMENTS = ("r", "s")        # relaxed / strict, used for both adkim and aspf
+DMARC_REPORT_USER = "reports"        # aggregate reports go to reports@<Sender domain>
+DMARC_RECORD_OWNER = "_dmarc"
+
+
+def build_dmarc_record(cfg: LabConfig, policy: str, alignment: str) -> str:
+    """DMARC TXT value for the Sender domain, e.g.
+    'v=DMARC1; p=none; rua=mailto:reports@tvrtka.test; adkim=r; aspf=r'.
+
+    Only the three policies and the two alignment modes are accepted. The
+    report address is fixed to the Sender's own 'reports' mailbox, which must
+    be listed in lab.toml, so aggregate reports never leave the lab.
+    """
+    if policy not in DMARC_POLICIES:
+        raise ZoneEditError(f"Nepodržana DMARC politika '{policy}' (dopušteno: {', '.join(DMARC_POLICIES)}).")
+    if alignment not in DMARC_ALIGNMENTS:
+        raise ZoneEditError(f"Nepodržan način usklađivanja '{alignment}' (dopušteno: r ili s).")
+    sender = cfg.vms["sender"]
+    if sender.domain is None or DMARC_REPORT_USER not in sender.mail_users:
+        raise ZoneEditError(
+            f"Za DMARC izvještaje Sender mora imati domenu i korisnika '{DMARC_REPORT_USER}' u lab.toml."
+        )
+    report_address = check_lab_address(f"{DMARC_REPORT_USER}@{sender.domain}")
+    return f"v=DMARC1; p={policy}; rua=mailto:{report_address}; adkim={alignment}; aspf={alignment}"
 
 
 # --------------------------------------------------------------------------
@@ -293,6 +320,18 @@ def plan_dkim_publish(cfg: LabConfig, record_value: str, today: date | None = No
     domain, path = sender_zone(cfg)
     record = txt_record(dkim_record_owner(cfg), record_value)
     return plan_zone_block(domain, path, "dkim", [record], "v=DKIM1", today)
+
+
+def plan_dmarc_publish(cfg: LabConfig, policy: str, alignment: str, today: date | None = None) -> ZoneChange:
+    """Planned change that publishes (or replaces) the DMARC record of the Sender domain.
+
+    The record goes to _dmarc in its own 'dmarc' block, so changing the policy
+    replaces the block (new serial); the same policy again changes nothing.
+    A v=DMARC1 record outside the block is refused.
+    """
+    domain, path = sender_zone(cfg)
+    record = txt_record(DMARC_RECORD_OWNER, build_dmarc_record(cfg, policy, alignment))
+    return plan_zone_block(domain, path, "dmarc", [record], "v=DMARC1", today)
 
 
 def dkim_record_owner(cfg: LabConfig) -> str:

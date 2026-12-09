@@ -254,6 +254,14 @@ def cmd_dkim_publish(cfg: LabConfig, args: argparse.Namespace) -> int:
     return _publish_zone_change(cfg, args, change, "DKIM", name, record)
 
 
+def cmd_dmarc_publish(cfg: LabConfig, args: argparse.Namespace) -> int:
+    system.require_role(cfg, "receiver")
+    record = dns_records.build_dmarc_record(cfg, args.policy, args.alignment)
+    change = dns_records.plan_dmarc_publish(cfg, args.policy, args.alignment)
+    name = f"{dns_records.DMARC_RECORD_OWNER}.{change.domain}"
+    return _publish_zone_change(cfg, args, change, "DMARC", name, record)
+
+
 def _publish_zone_change(
     cfg: LabConfig,
     args: argparse.Namespace,
@@ -389,6 +397,18 @@ def build_parser() -> argparse.ArgumentParser:
     dkim_publish.add_argument("--apply", action="store_true",
                               help="stvarno primijeni izmjenu (potrebni sudo i potvrda)")
     dkim_publish.set_defaults(func=cmd_dkim_publish)
+
+    dmarc_parser = commands.add_parser("dmarc", help="DMARC zapis domene pošiljatelja (samo na Receiveru)")
+    dmarc_commands = dmarc_parser.add_subparsers(dest="dmarc_command", required=True, metavar="naredba")
+    dmarc_publish = dmarc_commands.add_parser(
+        "publish", help="objavi ili promijeni DMARC zapis u BIND zoni (zadano: samo prikaz izmjene)")
+    dmarc_publish.add_argument("--policy", required=True, choices=dns_records.DMARC_POLICIES,
+                               help="politika p= (none, quarantine ili reject)")
+    dmarc_publish.add_argument("--alignment", default="r", choices=dns_records.DMARC_ALIGNMENTS,
+                               help="usklađivanje adkim= i aspf=: r (relaxed, zadano) ili s (strict)")
+    dmarc_publish.add_argument("--apply", action="store_true",
+                               help="stvarno primijeni izmjenu (potrebni sudo i potvrda)")
+    dmarc_publish.set_defaults(func=cmd_dmarc_publish)
 
     postfix_parser = commands.add_parser("postfix", help="povezivanje Postfixa s milterima (Sender i Receiver)")
     postfix_commands = postfix_parser.add_subparsers(dest="postfix_command", required=True, metavar="naredba")

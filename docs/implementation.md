@@ -564,3 +564,65 @@ provjeravaju stvarne dozvole datoteka (755/644, umask) izvršavaju se u
 potpunosti samo na Linuxu; na VM-u ih pokreće
 `python3 -B -m pytest tests/test_dkim.py tests/test_system.py`, ako je
 pytest ondje dostupan.
+
+## Faza 4 – DMARC (u izradi)
+
+Faza 4 uvodi DMARC zapis za `tvrtka.test` i OpenDMARC na Receiveru. Ovaj
+odjeljak trenutačno opisuje samo prvi korak, objavu DMARC zapisa. OpenDMARC,
+Postfix milteri, izvještaji i scenariji napada dodaju se u sljedećim koracima.
+Aplikacija ni ovdje ne računa DMARC sama: zapis samo objavljuje, a dolaznu
+poštu provjeravat će OpenDMARC.
+
+### DMARC zapis
+
+Početni zapis (`_dmarc.tvrtka.test`):
+
+```
+v=DMARC1; p=none; rua=mailto:reports@tvrtka.test; adkim=r; aspf=r
+```
+
+- `p=` je politika: `none` (samo promatranje), `quarantine` ili `reject`.
+- `adkim=` i `aspf=` su usklađivanje DKIM-a i SPF-a s domenom iz `From:`:
+  `r` (relaxed) ili `s` (strict). Opcija `--alignment` postavlja oba.
+- `rua=` je uvijek `reports@<domena Sendera>`. Taj korisnik mora postojati u
+  `lab.toml`, pa agregatni izvještaji ne mogu otići izvan laboratorija.
+- Druge vrijednosti (npr. `pct`, `ruf`, druga adresa) naredba ne prihvaća.
+
+Objava koristi isti postupak kao SPF u fazi 2 (diff, `named-checkzone` u
+privremenoj datoteci, potvrda, sigurnosna kopija, upis, `rndc reload`,
+provjera da BIND poslužuje novi serijski broj i zapis, vraćanje pri grešci).
+Zapis je u vlastitom bloku:
+
+```
+; BEGIN dmarclab dmarc (managed by dmarclab, do not edit by hand)
+_dmarc IN TXT "v=DMARC1; p=none; rua=mailto:reports@tvrtka.test; adkim=r; aspf=r"
+; END dmarclab dmarc
+```
+
+Promjena politike zamjenjuje taj blok i povećava serijski broj. Ista
+politika ponovno ne mijenja ništa. `v=DMARC1` zapis izvan bloka se odbija.
+
+Na Receiveru, iz zajedničke mape:
+
+```
+python3 -B -m dmarclab dmarc publish --policy none                      # probni prikaz
+sudo python3 -B -m dmarclab dmarc publish --policy none --apply         # objava
+sudo python3 -B -m dmarclab dmarc publish --policy quarantine --apply   # promjena politike
+sudo python3 -B -m dmarclab dmarc publish --policy reject --alignment s --apply
+```
+
+`--policy` je obavezan, pa se politika nikad ne mijenja slučajno. Bez
+`--alignment` vrijedi `r`: pri prelasku na strogo usklađivanje treba svaki
+put navesti `--alignment s` (diff prije potvrde pokazuje točnu promjenu).
+
+Zona ima TTL 60 s i negativni TTL (SOA minimum) 60 s. Nakon promjene
+politike treba provjeriti što vidi sistemski resolver Receivera, preko kojeg
+će zapis čitati OpenDMARC, i po potrebi pričekati do 60 s:
+
+```
+dig @127.0.0.53 TXT _dmarc.tvrtka.test +short
+```
+
+Stanje u laboratoriju: naredba još nije pokrenuta na Receiveru (nije
+provjerena u laboratoriju). Jedinični testovi (Windows): `python -m pytest` –
+231 prolaz, 1 preskočen.

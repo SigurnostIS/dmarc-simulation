@@ -1,0 +1,21 @@
+# Synthetic opendkim.conf with the active options of the Ubuntu 24.04 package default.
+
+# Log to syslog
+Syslog			yes
+SyslogSuccess		yes
+
+Canonicalization	relaxed/simple
+OversignHeaders		From
+
+#Mode			sv
+#Domain			example.com
+#Selector		2020
+#KeyFile		/etc/dkimkeys/example.private
+
+UserID			opendkim
+UMask			007
+
+Socket			local:/run/opendkim/opendkim.sock
+PidFile			/run/opendkim/opendkim.pid
+
+TrustAnchorFile		/usr/share/dns/root.key

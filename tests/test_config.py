@@ -31,6 +31,10 @@ def test_repository_lab_toml_is_valid(cfg):
     assert cfg.vms["receiver"].hostname == "mail.primatelj.test"
     assert cfg.vms["sender"].mail_users == ("zaposlenik", "direktor", "reports")
     assert "opendmarc" in cfg.vms["receiver"].services_inactive
+    assert "opendmarc" not in cfg.vms["receiver"].services_active              # Phase 4 not started
+    for role in ("sender", "receiver"):                                          # Phase 3 verified in the lab
+        assert "opendkim" in cfg.vms[role].services_active
+        assert "opendkim" not in cfg.vms[role].services_inactive
     assert cfg.backup_dir == PurePosixPath("/home/vboxuser/DMARC_projekt/backups")
     assert cfg.zones == {"tvrtka.test": PurePosixPath("/etc/bind/db.tvrtka.test")}
 

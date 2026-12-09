@@ -10,7 +10,7 @@ import sys
 from email.message import Message
 from pathlib import Path
 
-from . import auth_results, dns_records, mail, system
+from . import auth_results, dkim, dns_records, mail, postfix, system
 from .config import DEFAULT_CONFIG_PATH, DmarcLabError, LabConfig, load_config
 
 PASSWORD_ENV = "DMARCLAB_PASSWORD"
@@ -109,11 +109,165 @@ def cmd_spf_publish(cfg: LabConfig, args: argparse.Namespace) -> int:
     system.require_role(cfg, "receiver")
     change = dns_records.plan_spf_publish(cfg)
     record = dns_records.build_spf_record(cfg)
+    return _publish_zone_change(cfg, args, change, "SPF", change.domain, record)
+
+
+def cmd_dkim_keygen(cfg: LabConfig, args: argparse.Namespace) -> int:
+    sender = system.require_role(cfg, "sender")
+    _require_root("/etc/dkimkeys je dostupan samo korisniku root")
+    assert sender.domain is not None
+    private, public = dkim.key_paths(cfg.dkim_selector)
+
+    if private.exists() or public.exists():
+        problems = dkim.private_key_problems(private)
+        print(f"Nema promjene: DKIM ključ za selektor '{cfg.dkim_selector}' već postoji ({private}).")
+        for problem in problems:
+            print(f"  UPOZORENJE: {problem}")
+        return EXIT_ERROR if problems else EXIT_OK
+
+    print(f"Bit će stvoren {dkim.KEY_BITS}-bitni RSA ključ (sha256) za domenu {sender.domain}, "
+          f"selektor '{cfg.dkim_selector}':")
+    print(f"  {private}  (privatni ključ, {dkim.KEY_OWNER}:{dkim.KEY_OWNER}, 600 – ostaje na Senderu)")
+    print(f"  {public}  (javni zapis, 644)")
+    if not args.apply:
+        print("Probni prikaz (dry-run): ništa nije promijenjeno. Za stvaranje ključa pokrenite ponovno s --apply.")
+        return EXIT_OK
+    if not system.confirm("Stvoriti novi DKIM ključ?"):
+        print("Odustano: ništa nije promijenjeno.")
+        return EXIT_ERROR
+
+    dkim.generate_key(sender.domain, cfg.dkim_selector)
+    print("DKIM ključ je stvoren. Privatni ključ nije ispisan niti kopiran.")
+    print("Sljedeći korak: sudo python3 -B -m dmarclab dkim export")
+    return EXIT_OK
+
+
+def cmd_dkim_export(cfg: LabConfig, args: argparse.Namespace) -> int:
+    sender = system.require_role(cfg, "sender")
+    _require_root("javni zapis je u /etc/dkimkeys, dostupnom samo korisniku root")
+    _, public = dkim.key_paths(cfg.dkim_selector)
+    record = dkim.read_public_record_file(public)     # reads only the PUBLIC .txt file
+
+    out: Path = args.out or cfg.results_dir / f"dkim-{cfg.dkim_selector}.{sender.domain}.txt"
+    if out.suffix == ".private" or dkim.KEY_DIR in out.resolve().parents:
+        raise DmarcLabError(f"Izvoz u {out} nije dopušten: javni zapis se ne sprema uz privatni ključ.")
+    content = record + "\n"
+    if out.exists() and out.read_text(encoding="utf-8") == content:
+        print(f"Nema promjene: {out} već sadrži ovaj javni zapis.")
+    else:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(content, encoding="utf-8", newline="\n")
+        print(f"Javni DKIM zapis spremljen je u {out}.")
+    print(f"  {record}")
+    print("Privatni ključ nije pročitan niti kopiran. Sljedeći korak na Receiveru:")
+    print(f"  python3 -B -m dmarclab dkim publish --file {out}")
+    return EXIT_OK
+
+
+def cmd_dkim_configure(cfg: LabConfig, args: argparse.Namespace) -> int:
+    vm = system.require_role(cfg, "sender", "receiver")
+    _require_root("provjera ključa u /etc/dkimkeys i upravljanje servisom opendkim")
+    if vm.role == "sender":
+        dkim.check_sender_key_ready(cfg)
+        print("Ključ je spreman: isti javni ključ objavljen je u DNS-u.")
+
+    change = dkim.plan_opendkim_config(cfg, vm.role)
+    unbound = dkim.plan_unbound_config()
+    active, enabled = system.service_state(dkim.SERVICE)
+    print(f"Konfiguracija: {change.path} i {unbound.path} (uloga: {vm.role}, servis opendkim: {active}, {enabled})")
+    if not change.changed and not unbound.changed and active == "active" and enabled == "enabled":
+        lookup = dkim.run_key_lookup(cfg, vm.role, change.path)
+        print(f"opendkim-testkey: {lookup}")
+        print("Nema promjene: opendkim je već konfiguriran, aktivan i omogućen.")
+        return EXIT_OK
+    if change.changed:
+        print(system.unified_diff(change.old_text, change.new_text, str(change.path)))
+    if unbound.changed:
+        if not unbound.exists:
+            print(f"Datoteka {unbound.path} ne postoji i bit će stvorena (root:root, 644):")
+        print(system.unified_diff(unbound.old_text, unbound.new_text, str(unbound.path)))
+    if not change.changed and not unbound.changed:
+        print("Datoteke su već ispravne, ali servis opendkim nije aktivan i omogućen; bit će pokrenut.")
+    dkim.validate_candidate(change, unbound)
+    print("opendkim -n: nova konfiguracija je ispravna.")
+    lookup = dkim.check_candidate_key_lookup(cfg, vm.role, change, unbound)
+    print(f"opendkim-testkey (nova konfiguracija): {lookup}")
+
+    if not args.apply:
+        print("Probni prikaz (dry-run): ništa nije promijenjeno. Za primjenu pokrenite ponovno s --apply.")
+        return EXIT_OK
+    if not system.confirm("Primijeniti konfiguraciju i (ponovno) pokrenuti opendkim?"):
+        print("Odustano: ništa nije promijenjeno.")
+        return EXIT_ERROR
+
+    backup = dkim.apply_opendkim_config(
+        change, Path(str(cfg.backup_dir)), unbound=unbound,
+        verify=lambda: dkim.run_key_lookup(cfg, vm.role, change.path),
+    )
+    print(f"opendkim je konfiguriran, omogućen i sluša na 127.0.0.1:{dkim.MILTER_PORT}; "
+          "opendkim-testkey vidi ključ.")
+    print(f"Sigurnosna kopija prethodne konfiguracije: {backup}")
+    if not unbound.exists:
+        print(f"Stvorena je nova datoteka {unbound.path} (prije nije postojala, nema sigurnosne kopije).")
+    elif unbound.changed:
+        print(f"Sigurnosna kopija datoteke {unbound.path}: {backup.parent / unbound.path.name}")
+    print("Sljedeći korak: sudo python3 -B -m dmarclab postfix milter --apply")
+    return EXIT_OK
+
+
+def cmd_postfix_milter(cfg: LabConfig, args: argparse.Namespace) -> int:
+    vm = system.require_role(cfg, "sender", "receiver")
+    change = postfix.plan_milter_change(cfg, vm.role)
+    print(f"Postfix ({change.path}, uloga: {vm.role}):")
+    for name, value in change.settings.items():
+        print(f"  {name} = {value}")
+    print("  milter_default_action se ne mijenja (tempfail: bez OpenDKIM-a pošta čeka u redu).")
+    if not change.changed:
+        print("Nema promjene: Postfix je već povezan s OpenDKIM-om.")
+        return EXIT_OK
+    print(system.unified_diff(change.old_text, change.new_text, str(change.path)))
+
+    milter_up = system.port_open("127.0.0.1", dkim.MILTER_PORT)
+    if not milter_up:
+        print(f"UPOZORENJE: OpenDKIM ne sluša na 127.0.0.1:{dkim.MILTER_PORT}; najprije 'dkim configure --apply'.")
+    if not args.apply:
+        print("Probni prikaz (dry-run): ništa nije promijenjeno. Za primjenu pokrenite ponovno s --apply.")
+        return EXIT_OK
+    if not milter_up:
+        raise DmarcLabError("Primjena odbijena: bez OpenDKIM-a Postfix bi zadržavao svu poštu (tempfail).")
+    _require_root("pisanje main.cf i postfix reload")
+    if not system.confirm("Primijeniti ovu izmjenu Postfixa?"):
+        print("Odustano: ništa nije promijenjeno.")
+        return EXIT_ERROR
+
+    backup = postfix.apply_milter_change(change, Path(str(cfg.backup_dir)))
+    print("Postfix je povezan s OpenDKIM-om (postfix check i postfix reload uspješni).")
+    print(f"Sigurnosna kopija prethodnog main.cf: {backup}")
+    return EXIT_OK
+
+
+def cmd_dkim_publish(cfg: LabConfig, args: argparse.Namespace) -> int:
+    system.require_role(cfg, "receiver")
+    record = dkim.read_public_record_file(args.file)
+    change = dns_records.plan_dkim_publish(cfg, record)
+    name = f"{dns_records.dkim_record_owner(cfg)}.{change.domain}"
+    return _publish_zone_change(cfg, args, change, "DKIM", name, record)
+
+
+def _publish_zone_change(
+    cfg: LabConfig,
+    args: argparse.Namespace,
+    change: dns_records.ZoneChange,
+    label: str,
+    verify_name: str,
+    record: str,
+) -> int:
+    """Shared flow: show, validate, then (with --apply, sudo and confirmation) publish."""
     print(f"Zona: {change.domain} ({change.path})")
-    print(f"SPF zapis: {record}")
+    print(f"{label} zapis ({verify_name}): {record}")
 
     if not change.changed:
-        print("Nema promjene: SPF zapis je već objavljen u bloku 'dmarclab spf'.")
+        print(f"Nema promjene: {label} zapis je već objavljen u bloku dmarclab.")
         return EXIT_OK
 
     print(system.unified_diff(change.old_text, change.new_text, str(change.path)))
@@ -123,18 +277,22 @@ def cmd_spf_publish(cfg: LabConfig, args: argparse.Namespace) -> int:
     if not args.apply:
         print("Probni prikaz (dry-run): ništa nije promijenjeno. Za primjenu pokrenite ponovno s --apply.")
         return EXIT_OK
-    if not _running_as_root():
-        raise DmarcLabError("Za --apply naredbu je potrebno pokrenuti sa sudo (pisanje zone i rndc reload).")
+    _require_root("pisanje zone i rndc reload")
     if not system.confirm("Primijeniti ovu izmjenu zone?"):
         print("Odustano: ništa nije promijenjeno.")
         return EXIT_ERROR
 
     backup = dns_records.apply_zone_change(
-        change, Path(str(cfg.backup_dir)), str(cfg.dns_server), change.domain, record
+        change, Path(str(cfg.backup_dir)), str(cfg.dns_server), verify_name, record
     )
-    print(f"SPF zapis je objavljen. Novi serijski broj: {change.new_serial}.")
+    print(f"{label} zapis je objavljen. Novi serijski broj: {change.new_serial}.")
     print(f"Sigurnosna kopija prethodne zone: {backup}")
     return EXIT_OK
+
+
+def _require_root(reason: str) -> None:
+    if not _running_as_root():
+        raise DmarcLabError(f"Ovu naredbu potrebno je pokrenuti sa sudo ({reason}).")
 
 
 def _running_as_root() -> bool:
@@ -204,6 +362,41 @@ def build_parser() -> argparse.ArgumentParser:
     publish.add_argument("--apply", action="store_true",
                          help="stvarno primijeni izmjenu (potrebni sudo i potvrda)")
     publish.set_defaults(func=cmd_spf_publish)
+
+    dkim_parser = commands.add_parser("dkim", help="DKIM ključ i OpenDKIM (Sender potpisuje, Receiver provjerava)")
+    dkim_commands = dkim_parser.add_subparsers(dest="dkim_command", required=True, metavar="naredba")
+    keygen = dkim_commands.add_parser(
+        "keygen", help="stvori 2048-bitni DKIM ključ (samo Sender, sudo; zadano: samo prikaz)")
+    keygen.add_argument("--apply", action="store_true", help="stvarno stvori ključ (potrebna potvrda)")
+    keygen.set_defaults(func=cmd_dkim_keygen)
+
+    export = dkim_commands.add_parser(
+        "export", help="spremi javni DKIM zapis u zajedničku mapu (samo Sender, sudo)")
+    export.add_argument("--out", type=Path,
+                        help="izlazna datoteka (zadano: results/dkim-<selektor>.<domena>.txt)")
+    export.set_defaults(func=cmd_dkim_export)
+
+    configure = dkim_commands.add_parser(
+        "configure", help="konfiguriraj i pokreni opendkim za ulogu ovog stroja (sudo; zadano: samo prikaz)")
+    configure.add_argument("--apply", action="store_true",
+                           help="stvarno primijeni izmjenu i pokreni opendkim (potrebna potvrda)")
+    configure.set_defaults(func=cmd_dkim_configure)
+
+    dkim_publish = dkim_commands.add_parser(
+        "publish", help="objavi javni DKIM ključ u BIND zoni (samo Receiver; zadano: samo prikaz izmjene)")
+    dkim_publish.add_argument("--file", type=Path, required=True,
+                              help="datoteka s javnim ključem (izlaz naredbe 'dkim export' na Senderu)")
+    dkim_publish.add_argument("--apply", action="store_true",
+                              help="stvarno primijeni izmjenu (potrebni sudo i potvrda)")
+    dkim_publish.set_defaults(func=cmd_dkim_publish)
+
+    postfix_parser = commands.add_parser("postfix", help="povezivanje Postfixa s milterima (Sender i Receiver)")
+    postfix_commands = postfix_parser.add_subparsers(dest="postfix_command", required=True, metavar="naredba")
+    milter = postfix_commands.add_parser(
+        "milter", help="poveži Postfix s OpenDKIM-om za ulogu ovog stroja (zadano: samo prikaz izmjene)")
+    milter.add_argument("--apply", action="store_true",
+                        help="stvarno primijeni izmjenu (potrebni sudo i potvrda)")
+    milter.set_defaults(func=cmd_postfix_milter)
 
     return parser
 

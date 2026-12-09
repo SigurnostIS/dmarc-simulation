@@ -58,3 +58,292 @@ def test_spf_publish_apply_stops_when_not_confirmed(receiver, monkeypatch, capsy
     assert cli.main(["spf", "publish", "--apply"]) == cli.EXIT_ERROR
     assert "Odustano" in capsys.readouterr().out
     assert receiver.read_text(encoding="utf-8") == ZONE
+
+
+def test_spf_publish_reports_no_change_when_already_published(receiver, capsys):
+    receiver.write_text(dns_records.plan_spf_publish(None).new_text, encoding="utf-8", newline="\n")
+    assert cli.main(["spf", "publish", "--apply"]) == cli.EXIT_OK      # nothing to apply, no sudo needed
+    out = capsys.readouterr().out
+    assert "Nema promjene: SPF zapis je već objavljen" in out and "---" not in out
+
+
+DKIM_VALUE = "v=DKIM1; h=sha256; k=rsa; p=" + "A" * 392
+
+
+@pytest.fixture
+def dkim_receiver(monkeypatch, tmp_path):
+    """The confirmed Receiver with a temporary zone; the record file 'contains' DKIM_VALUE."""
+    zone = tmp_path / "db.tvrtka.test"
+    zone.write_text(ZONE, encoding="utf-8", newline="\n")
+    monkeypatch.setattr(system, "require_role", lambda cfg, *roles: cfg.vms[roles[0]])
+    monkeypatch.setattr(cli.dkim, "read_public_record_file", lambda path: DKIM_VALUE)
+    monkeypatch.setattr(
+        dns_records, "plan_dkim_publish",
+        lambda cfg, value: dns_records.plan_zone_block(
+            "tvrtka.test", zone, "dkim", [dns_records.txt_record("mail._domainkey", value)], "v=DKIM1",
+            date(2026, 12, 7)),
+    )
+    monkeypatch.setattr(dns_records, "validate_candidate", lambda change: None)
+    return zone
+
+
+def test_dkim_publish_refuses_outside_the_receiver_before_reading_the_file(monkeypatch):
+    def refuse(cfg, *roles):
+        raise LabRestrictionError("samo na stroju 'receiver'")
+
+    monkeypatch.setattr(system, "require_role", refuse)
+    monkeypatch.setattr(cli.dkim, "read_public_record_file", lambda path: pytest.fail("must not read"))
+    assert cli.main(["dkim", "publish", "--file", "x.txt"]) == cli.EXIT_ERROR
+
+
+def test_dkim_publish_dry_run_shows_the_record_and_changes_nothing(dkim_receiver, monkeypatch, capsys):
+    monkeypatch.setattr(dns_records, "apply_zone_change", lambda *a, **k: pytest.fail("apply must not run"))
+    assert cli.main(["dkim", "publish", "--file", "x.txt"]) == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert "DKIM zapis (mail._domainkey.tvrtka.test)" in out
+    assert '+mail._domainkey IN TXT "v=DKIM1; h=sha256; k=rsa; p=' in out and "dry-run" in out
+    assert dkim_receiver.read_text(encoding="utf-8") == ZONE
+
+
+def test_dkim_publish_apply_verifies_the_full_record_name(dkim_receiver, monkeypatch, capsys):
+    calls = []
+    monkeypatch.setattr(cli, "_running_as_root", lambda: True)
+    monkeypatch.setattr(system, "confirm", lambda question: True)
+    monkeypatch.setattr(dns_records, "apply_zone_change",
+                        lambda change, backup_root, server, name, value: calls.append((name, value)) or tmp_backup)
+    tmp_backup = dkim_receiver.parent / "backup"
+    assert cli.main(["dkim", "publish", "--file", "x.txt", "--apply"]) == cli.EXIT_OK
+    assert calls == [("mail._domainkey.tvrtka.test", DKIM_VALUE)]
+    assert "DKIM zapis je objavljen" in capsys.readouterr().out
+
+
+@pytest.fixture
+def sender_keys(monkeypatch, tmp_path):
+    """The confirmed Sender, run with sudo, with a temporary key directory; real key generation fails the test."""
+    state = {"generated": [], "dir": tmp_path}
+    monkeypatch.setattr(system, "require_role", lambda cfg, *roles: cfg.vms[roles[0]])
+    monkeypatch.setattr(cli, "_running_as_root", lambda: True)
+    monkeypatch.setattr(cli.dkim, "key_paths", lambda selector: (tmp_path / f"{selector}.private",
+                                                                 tmp_path / f"{selector}.txt"))
+    monkeypatch.setattr(cli.dkim, "generate_key",
+                        lambda domain, selector: state["generated"].append((domain, selector)))
+    return state
+
+
+def test_dkim_keygen_needs_sudo_even_for_a_dry_run(sender_keys, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_running_as_root", lambda: False)
+    assert cli.main(["dkim", "keygen"]) == cli.EXIT_ERROR
+    assert "sudo" in capsys.readouterr().err and sender_keys["generated"] == []
+
+
+def test_dkim_keygen_dry_run_and_apply(sender_keys, monkeypatch, capsys):
+    assert cli.main(["dkim", "keygen"]) == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert "2048-bitni RSA ključ" in out and "mail.private" in out and "dry-run" in out
+    assert sender_keys["generated"] == []
+
+    monkeypatch.setattr(system, "confirm", lambda question: True)
+    assert cli.main(["dkim", "keygen", "--apply"]) == cli.EXIT_OK
+    assert sender_keys["generated"] == [("tvrtka.test", "mail")]
+
+
+def test_dkim_keygen_never_replaces_an_existing_key(sender_keys, monkeypatch, capsys):
+    (sender_keys["dir"] / "mail.private").write_text("existing\n", encoding="utf-8")
+    monkeypatch.setattr(cli.dkim, "private_key_problems", lambda path: [])
+    assert cli.main(["dkim", "keygen", "--apply"]) == cli.EXIT_OK
+    assert "Nema promjene" in capsys.readouterr().out and sender_keys["generated"] == []
+
+    monkeypatch.setattr(cli.dkim, "private_key_problems", lambda path: ["mora imati dozvole 600"])
+    assert cli.main(["dkim", "keygen", "--apply"]) == cli.EXIT_ERROR
+    assert "UPOZORENJE: mora imati dozvole 600" in capsys.readouterr().out
+
+
+def test_dkim_export_writes_only_the_public_record(sender_keys, monkeypatch, tmp_path, capsys):
+    read = []
+    monkeypatch.setattr(cli.dkim, "read_public_record_file", lambda path: read.append(path.name) or DKIM_VALUE)
+    out = tmp_path / "shared" / "dkim-mail.tvrtka.test.txt"
+    assert cli.main(["dkim", "export", "--out", str(out)]) == cli.EXIT_OK
+    assert read == ["mail.txt"]                                          # never mail.private
+    assert out.read_text(encoding="utf-8") == DKIM_VALUE + "\n"
+    assert "dkim publish --file" in capsys.readouterr().out
+
+    assert cli.main(["dkim", "export", "--out", str(out)]) == cli.EXIT_OK
+    assert "Nema promjene" in capsys.readouterr().out
+
+    assert cli.main(["dkim", "export", "--out", str(tmp_path / "copy.private")]) == cli.EXIT_ERROR
+    assert "nije dopušten" in capsys.readouterr().err
+
+
+@pytest.fixture
+def opendkim_vm(monkeypatch):
+    """Run as root on a VM of the chosen role; planning, checks and apply are stand-ins."""
+    state = {"role": "receiver", "changed": True, "unbound": "missing", "service": ("inactive", "disabled"),
+             "applied": [], "key_checked": [], "lookups": []}
+
+    def plan(cfg, role):
+        new = "Mode v\n" if state["changed"] else "old\n"
+        return cli.dkim.ConfigChange(Path("/etc/opendkim.conf"), "old\n", new)
+
+    def plan_unbound():
+        path = Path("/etc/opendkim-unbound.conf")
+        if state["unbound"] == "missing":
+            return cli.dkim.ConfigChange(path, "", "server:\n", exists=False)
+        if state["unbound"] == "unsafe":
+            raise cli.dkim.OpenDkimConfigError(f"Postojeća datoteka {path} nije sigurna za OpenDKIM")
+        return cli.dkim.ConfigChange(path, "server:\n", "server:\n")
+
+    def apply(change, backup_root, unbound=None, verify=None):
+        state["applied"].append((change, unbound))
+        verify()
+        return Path("/backup/20261209T100000Z/opendkim.conf")
+
+    monkeypatch.setattr(system, "require_role", lambda cfg, *roles: cfg.vms[state["role"]])
+    monkeypatch.setattr(cli, "_running_as_root", lambda: True)
+    monkeypatch.setattr(cli.dkim, "check_sender_key_ready", lambda cfg: state["key_checked"].append(True))
+    monkeypatch.setattr(cli.dkim, "plan_opendkim_config", plan)
+    monkeypatch.setattr(cli.dkim, "plan_unbound_config", plan_unbound)
+    monkeypatch.setattr(system, "service_state", lambda name: state["service"])
+    monkeypatch.setattr(cli.dkim, "validate_candidate", lambda change, unbound: None)
+    monkeypatch.setattr(cli.dkim, "check_candidate_key_lookup",
+                        lambda cfg, role, change, unbound: state["lookups"].append(("candidate", role)) or "key OK")
+    monkeypatch.setattr(cli.dkim, "run_key_lookup",
+                        lambda cfg, role, path: state["lookups"].append(("live", role, str(path))) or "key OK")
+    monkeypatch.setattr(cli.dkim, "apply_opendkim_config", apply)
+    monkeypatch.setattr(system, "confirm", lambda question: True)
+    return state
+
+
+def test_dkim_configure_dry_run_shows_the_diff(opendkim_vm, capsys):
+    assert cli.main(["dkim", "configure"]) == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert "+Mode v" in out and "dry-run" in out and opendkim_vm["applied"] == []
+    assert opendkim_vm["key_checked"] == []                       # the Receiver has no key
+
+
+def test_dkim_configure_on_the_sender_checks_the_key_first(opendkim_vm):
+    opendkim_vm["role"] = "sender"
+    assert cli.main(["dkim", "configure", "--apply"]) == cli.EXIT_OK
+    assert opendkim_vm["key_checked"] == [True] and len(opendkim_vm["applied"]) == 1
+
+
+def test_dkim_configure_no_change_only_when_file_and_service_are_ready(opendkim_vm, capsys):
+    opendkim_vm["changed"] = False
+    opendkim_vm["unbound"] = "ready"
+    opendkim_vm["service"] = ("active", "enabled")
+    assert cli.main(["dkim", "configure", "--apply"]) == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert "Nema promjene" in out and "opendkim-testkey: key OK" in out and opendkim_vm["applied"] == []
+    assert [lookup[:2] for lookup in opendkim_vm["lookups"]] == [("live", "receiver")]
+    opendkim_vm["lookups"].clear()
+
+    opendkim_vm["service"] = ("inactive", "disabled")             # right file, service not running
+    assert cli.main(["dkim", "configure", "--apply"]) == cli.EXIT_OK
+    assert "bit će pokrenut" in capsys.readouterr().out and len(opendkim_vm["applied"]) == 1
+
+
+def test_dkim_configure_no_change_but_the_key_lookup_fails(opendkim_vm, monkeypatch, capsys):
+    opendkim_vm["changed"], opendkim_vm["unbound"] = False, "ready"
+    opendkim_vm["service"] = ("active", "enabled")
+
+    def not_found(cfg, role, path):
+        raise cli.dkim.DkimKeyError("opendkim-testkey nije uspio dohvatiti ključ mail._domainkey.tvrtka.test")
+
+    monkeypatch.setattr(cli.dkim, "run_key_lookup", not_found)
+    assert cli.main(["dkim", "configure", "--apply"]) == cli.EXIT_ERROR
+    captured = capsys.readouterr()
+    assert "opendkim-testkey nije uspio" in captured.err and "Nema promjene" not in captured.out
+    assert opendkim_vm["applied"] == []                           # nothing is rewritten or restarted
+
+
+def test_dkim_configure_refuses_on_the_tester(monkeypatch, capsys):
+    def refuse(cfg, *roles):
+        raise LabRestrictionError("samo na jednom od strojeva 'sender', 'receiver'")
+
+    monkeypatch.setattr(system, "require_role", refuse)
+    assert cli.main(["dkim", "configure", "--apply"]) == cli.EXIT_ERROR
+    assert "'sender', 'receiver'" in capsys.readouterr().err
+
+
+@pytest.fixture
+def milter_vm(monkeypatch):
+    """The confirmed Sender, as root; planning and apply are stand-ins."""
+    state = {"changed": True, "milter_up": True, "applied": []}
+
+    def plan(cfg, role):
+        settings = {"smtpd_milters": "inet:127.0.0.1:8891"}
+        new = "smtpd_milters = inet:127.0.0.1:8891\n" if state["changed"] else "x = 1\n"
+        return cli.postfix.PostfixChange(Path("/etc/postfix/main.cf"), "x = 1\n", new, settings)
+
+    monkeypatch.setattr(system, "require_role", lambda cfg, *roles: cfg.vms["sender"])
+    monkeypatch.setattr(cli, "_running_as_root", lambda: True)
+    monkeypatch.setattr(cli.postfix, "plan_milter_change", plan)
+    monkeypatch.setattr(system, "port_open", lambda ip, port, timeout=3: state["milter_up"])
+    monkeypatch.setattr(system, "confirm", lambda question: True)
+    monkeypatch.setattr(cli.postfix, "apply_milter_change",
+                        lambda change, backup_root: state["applied"].append(change) or Path("/backup/main.cf"))
+    return state
+
+
+def test_postfix_milter_dry_run_and_apply(milter_vm, capsys):
+    assert cli.main(["postfix", "milter"]) == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert "+smtpd_milters = inet:127.0.0.1:8891" in out and "tempfail" in out and "dry-run" in out
+    assert milter_vm["applied"] == []
+    assert cli.main(["postfix", "milter", "--apply"]) == cli.EXIT_OK
+    assert len(milter_vm["applied"]) == 1
+
+
+def test_postfix_milter_is_refused_while_opendkim_is_not_listening(milter_vm, capsys):
+    milter_vm["milter_up"] = False
+    assert cli.main(["postfix", "milter"]) == cli.EXIT_OK                  # dry-run only warns
+    assert "UPOZORENJE: OpenDKIM ne sluša" in capsys.readouterr().out
+    assert cli.main(["postfix", "milter", "--apply"]) == cli.EXIT_ERROR
+    assert "tempfail" in capsys.readouterr().err and milter_vm["applied"] == []
+
+
+def test_postfix_milter_reports_no_change(milter_vm, capsys):
+    milter_vm["changed"] = False
+    assert cli.main(["postfix", "milter", "--apply"]) == cli.EXIT_OK
+    assert "Nema promjene" in capsys.readouterr().out and milter_vm["applied"] == []
+
+
+def test_dkim_configure_shows_the_new_unbound_file_and_checks_the_candidate(opendkim_vm, capsys):
+    opendkim_vm["changed"] = False                               # the fix is missing only in the Unbound file
+    opendkim_vm["service"] = ("active", "enabled")
+    assert cli.main(["dkim", "configure"]) == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert "ne postoji i bit će stvorena" in out and "+server:" in out and "Nema promjene" not in out
+    assert "opendkim-testkey (nova konfiguracija): key OK" in out
+    assert opendkim_vm["lookups"] == [("candidate", "receiver")] and opendkim_vm["applied"] == []
+
+
+def test_dkim_configure_apply_passes_the_unbound_plan_and_the_live_lookup(opendkim_vm, capsys):
+    assert cli.main(["dkim", "configure", "--apply"]) == cli.EXIT_OK
+    [(change, unbound)] = opendkim_vm["applied"]
+    assert not unbound.exists
+    assert [lookup[:2] for lookup in opendkim_vm["lookups"]] == [("candidate", "receiver"), ("live", "receiver")]
+    assert "prije nije postojala" in capsys.readouterr().out
+
+    opendkim_vm["unbound"] = "ready"
+    opendkim_vm["applied"].clear()
+    assert cli.main(["dkim", "configure", "--apply"]) == cli.EXIT_OK
+    assert "prije nije postojala" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("changed", [True, False])               # also when nothing else would change
+def test_dkim_configure_stops_when_the_unbound_file_is_unsafe(opendkim_vm, capsys, changed):
+    opendkim_vm["unbound"], opendkim_vm["changed"] = "unsafe", changed
+    opendkim_vm["service"] = ("active", "enabled")
+    assert cli.main(["dkim", "configure", "--apply"]) == cli.EXIT_ERROR
+    captured = capsys.readouterr()
+    assert "nije sigurna za OpenDKIM" in captured.err and "Nema promjene" not in captured.out
+    assert opendkim_vm["applied"] == [] and opendkim_vm["lookups"] == []
+
+
+def test_dkim_configure_stops_when_opendkim_cannot_see_the_key(opendkim_vm, monkeypatch, capsys):
+    def not_found(cfg, role, change, unbound):
+        raise cli.dkim.DkimKeyError("opendkim-testkey nije uspio dohvatiti ključ mail._domainkey.tvrtka.test")
+
+    monkeypatch.setattr(cli.dkim, "check_candidate_key_lookup", not_found)
+    assert cli.main(["dkim", "configure", "--apply"]) == cli.EXIT_ERROR
+    assert "opendkim-testkey nije uspio" in capsys.readouterr().err and opendkim_vm["applied"] == []

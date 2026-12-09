@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import difflib
 import logging
+import os
 import shutil
 import socket
 import subprocess
 import sys
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -77,15 +79,20 @@ def local_identity(cfg: LabConfig) -> Identity:
     return detect_role(cfg, hostnames, result.stdout.split())
 
 
-def require_role(cfg: LabConfig, role: str) -> VmConfig:
-    """Refuse to continue unless BOTH hostname and IP confirm that this VM has `role`."""
+def require_role(cfg: LabConfig, *roles: str) -> VmConfig:
+    """Refuse to continue unless BOTH hostname and IP confirm that this VM has one of `roles`.
+
+    Returns the confirmed VM, so a command allowed on several roles knows where it runs.
+    """
+    if not roles:
+        raise ValueError("require_role needs at least one role")
     identity = local_identity(cfg)
-    if identity.confirmed and identity.vm is not None and identity.vm.role == role:
+    if identity.confirmed and identity.vm is not None and identity.vm.role in roles:
         return identity.vm
-    expected = cfg.vms[role]
+    allowed = ", ".join(f"'{role}' ({cfg.vms[role].hostname}, {cfg.vms[role].ip})" for role in roles)
+    where = "na stroju" if len(roles) == 1 else "na jednom od strojeva"
     raise LabRestrictionError(
-        f"Ova naredba mijenja konfiguraciju i smije se pokrenuti samo na stroju '{role}' "
-        f"({expected.hostname}, {expected.ip}). {identity.detail}"
+        f"Ova naredba mijenja konfiguraciju i smije se pokrenuti samo {where} {allowed}. {identity.detail}"
     )
 
 
@@ -119,6 +126,88 @@ def backup_file(source: Path, backup_root: Path, now: datetime | None = None) ->
     return target
 
 
+def write_in_place(path: Path, content: bytes) -> None:
+    """Overwrite an existing file's content without replacing the file itself.
+
+    The file keeps its owner, group and permissions, which services such as
+    BIND or OpenDKIM rely on.
+    """
+    with path.open("r+b") as handle:
+        handle.seek(0)
+        handle.write(content)
+        handle.truncate()
+
+
+@dataclass(frozen=True)
+class CreatedFile:
+    """Proof that this run created `path`: its identity and content right after creation."""
+
+    path: Path
+    device: int
+    inode: int
+    content: bytes
+
+
+def create_file(path: Path, content: bytes, mode: int = 0o644) -> CreatedFile:
+    """Create a NEW file with `content` and `mode`; an existing file is never touched.
+
+    O_EXCL makes the creation fail if anything (also a symlink) already has
+    this name. The mode is set on the open descriptor, so it applies to the
+    file this call created, whatever the umask. If anything fails, the
+    partly written file is removed and the original error is raised; if even
+    the removal fails, the error says so and keeps the original as its cause.
+    The returned record lets remove_created_file() undo exactly this
+    creation and nothing else.
+    """
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        try:
+            handle = os.fdopen(fd, "wb")
+        except BaseException:
+            os.close(fd)                          # fdopen did not take the descriptor over
+            raise
+        with handle:
+            os.fchmod(handle.fileno(), mode)      # before the content is written
+            handle.write(content)
+            handle.flush()
+            info = os.fstat(handle.fileno())      # identity of the file we opened, not of the name
+    except BaseException as exc:
+        cleanup_error = _remove_partial_file(path)
+        if cleanup_error is None:
+            raise
+        message = f"Djelomično stvorena datoteka {path} nije uklonjena ({cleanup_error}); uklonite je ručno."
+        if not isinstance(exc, Exception):        # Ctrl+C and the like are never turned into errors
+            exc.add_note(message)
+            raise
+        raise DmarcLabError(f"Datoteku {path} nije moguće stvoriti ({exc}). {message}") from exc
+    return CreatedFile(path, info.st_dev, info.st_ino, content)
+
+
+def _remove_partial_file(path: Path) -> OSError | None:
+    """Remove a file create_file() made a moment ago (O_EXCL); return the error if that fails."""
+    try:
+        path.unlink()
+    except OSError as exc:
+        return exc
+    return None
+
+
+def remove_created_file(created: CreatedFile) -> None:
+    """Remove a file made by create_file(), but only if it is still that same file.
+
+    A file that was replaced (other inode) or edited since (other content)
+    is not ours to delete, so it is refused instead.
+    """
+    try:
+        info = created.path.lstat()
+    except FileNotFoundError:
+        return
+    same_file = (info.st_dev, info.st_ino) == (created.device, created.inode)
+    if not same_file or created.path.read_bytes() != created.content:
+        raise DmarcLabError(f"{created.path} više nije datoteka koju je stvorio ovaj postupak; nije uklonjena.")
+    created.path.unlink()
+
+
 def confirm(
     question: str,
     ask: Callable[[str], str] = input,
@@ -141,12 +230,45 @@ def service_state(name: str) -> tuple[str, str]:
     return active, enabled
 
 
+def enable_and_restart(name: str) -> None:
+    """Start a service at boot and (re)start it now; raise if systemctl fails."""
+    _systemctl("enable", name)
+    _systemctl("restart", name)
+
+
+def restore_service(name: str, active: str, enabled: str) -> None:
+    """Return a service to a state recorded by service_state(), e.g. after a failed change.
+
+    Only the plain enabled/disabled boot states are restored; others (static,
+    masked, ...) are never changed by dmarclab and are left as they are.
+    """
+    if enabled in ("enabled", "disabled"):
+        _systemctl("enable" if enabled == "enabled" else "disable", name)
+    _systemctl("restart" if active == "active" else "stop", name)
+
+
+def _systemctl(action: str, name: str) -> None:
+    result = run(["systemctl", action, name], timeout=60)
+    if result.returncode != 0:
+        raise DmarcLabError(f"systemctl {action} {name} nije uspio: {(result.stdout + result.stderr).strip()}")
+
+
 def port_open(ip: str, port: int, timeout: float = 3) -> bool:
     try:
         with socket.create_connection((ip, port), timeout=timeout):
             return True
     except OSError:
         return False
+
+
+def wait_for_port(ip: str, port: int, attempts: int = 10, delay: float = 1.0) -> None:
+    """Wait until something accepts TCP connections on ip:port (e.g. a restarted milter)."""
+    for attempt in range(attempts):
+        if port_open(ip, port, timeout=1):
+            return
+        if attempt < attempts - 1:
+            time.sleep(delay)
+    raise DmarcLabError(f"Na {ip}:{port} ništa ne prihvaća veze ni nakon {attempts} pokušaja.")
 
 
 def status(cfg: LabConfig) -> list[StatusLine]:
@@ -171,6 +293,7 @@ def status(cfg: LabConfig) -> list[StatusLine]:
         lines.extend(_service_lines(vm.services_active, vm.services_inactive))
         if vm.is_mail_server:
             lines.extend(_milter_lines())
+            lines.append(_opendkim_listener_line(vm))
     elif identity is not None:
         lines.append(StatusLine(INFO, "Servisi", "Provjera servisa preskočena jer uloga stroja nije potvrđena."))
 
@@ -208,6 +331,18 @@ def _service_lines(active: tuple[str, ...], inactive: tuple[str, ...]) -> list[S
             f"{name}: {state} ({enabled}) – instaliran, namjerno neaktivan u ovoj fazi projekta",
         ))
     return lines
+
+
+OPENDKIM_MILTER_PORT = 8891   # same as dkim.MILTER_PORT (system must not import dkim)
+
+
+def _opendkim_listener_line(vm: VmConfig) -> StatusLine:
+    """Is the OpenDKIM milter reachable where Postfix expects it (127.0.0.1:8891)?"""
+    listening = port_open("127.0.0.1", OPENDKIM_MILTER_PORT, timeout=1)
+    text = f"milter na 127.0.0.1:{OPENDKIM_MILTER_PORT}: {'sluša' if listening else 'ne sluša'}"
+    if "opendkim" in vm.services_active:
+        return StatusLine(OK if listening else ERROR, "OpenDKIM", text)
+    return StatusLine(INFO, "OpenDKIM", f"{text} (opendkim još nije označen kao aktivan u lab.toml)")
 
 
 def _milter_lines() -> list[StatusLine]:

@@ -1,3 +1,7 @@
+import errno
+import os
+import stat
+import sys
 from datetime import datetime, timezone
 
 import pytest
@@ -62,3 +66,233 @@ def test_confirm_requires_an_explicit_yes(answer, expected):
 def test_confirm_refuses_without_a_terminal():
     with pytest.raises(DmarcLabError, match="nije terminal"):
         system.confirm("Primijeniti?", ask=lambda prompt: "y", is_interactive=lambda: False)
+
+
+def test_require_role_accepts_any_of_several_roles(monkeypatch, cfg):
+    pretend_to_be(monkeypatch, "mail.tvrtka.test", "192.168.50.10")
+    assert system.require_role(cfg, "sender", "receiver").role == "sender"
+    pretend_to_be(monkeypatch, "tester.primatelj.test", "192.168.50.30")
+    with pytest.raises(LabRestrictionError, match="na jednom od strojeva 'sender'.*'receiver'"):
+        system.require_role(cfg, "sender", "receiver")
+
+
+@pytest.fixture
+def systemctl(monkeypatch):
+    calls, failing = [], set()
+
+    def fake_run(args, timeout=15):
+        calls.append(" ".join(args[1:]))
+        return system.CommandResult(tuple(args), 1 if args[1] in failing else 0, "", "boom" if args[1] in failing else "")
+
+    monkeypatch.setattr(system, "run", fake_run)
+    return calls, failing
+
+
+def test_enable_and_restart(systemctl):
+    calls, failing = systemctl
+    system.enable_and_restart("opendkim")
+    assert calls == ["enable opendkim", "restart opendkim"]
+    failing.add("restart")
+    with pytest.raises(DmarcLabError, match="systemctl restart opendkim nije uspio: boom"):
+        system.enable_and_restart("opendkim")
+
+
+@pytest.mark.parametrize(("active", "enabled", "expected"), [
+    ("inactive", "disabled", ["disable opendkim", "stop opendkim"]),     # the lab's starting state
+    ("active", "enabled", ["enable opendkim", "restart opendkim"]),
+    ("failed", "static", ["stop opendkim"]),                             # unusual boot state left alone
+])
+def test_restore_service_returns_to_the_recorded_state(systemctl, active, enabled, expected):
+    calls, _ = systemctl
+    system.restore_service("opendkim", active, enabled)
+    assert calls == expected
+
+
+def test_wait_for_port_retries_until_the_listener_is_up(monkeypatch):
+    answers = iter([False, False, True])
+    monkeypatch.setattr(system, "port_open", lambda ip, port, timeout=3: next(answers))
+    system.wait_for_port("127.0.0.1", 8891, attempts=3, delay=0)
+
+    monkeypatch.setattr(system, "port_open", lambda ip, port, timeout=3: False)
+    with pytest.raises(DmarcLabError, match="127.0.0.1:8891 ništa ne prihvaća veze ni nakon 2 pokušaja"):
+        system.wait_for_port("127.0.0.1", 8891, attempts=2, delay=0)
+
+
+def test_wait_for_port_with_a_real_listener():
+    import socket
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        system.wait_for_port("127.0.0.1", listener.getsockname()[1], attempts=1, delay=0)
+
+
+def test_write_in_place_replaces_content_but_keeps_the_file(tmp_path):
+    target = tmp_path / "opendkim.conf"
+    target.write_bytes(b"a much longer original content\n")
+    inode = target.stat().st_ino
+    system.write_in_place(target, b"short\n")
+    assert target.read_bytes() == b"short\n" and target.stat().st_ino == inode
+    with pytest.raises(FileNotFoundError):
+        system.write_in_place(tmp_path / "missing.conf", b"x")      # never creates a new file
+
+
+def test_create_file_never_touches_an_existing_file(tmp_path):
+    target = tmp_path / "opendkim-unbound.conf"
+    created = system.create_file(target, b"server:\n")
+    assert target.read_bytes() == b"server:\n" and created.inode == target.lstat().st_ino
+    with pytest.raises(FileExistsError):
+        system.create_file(target, b"other\n")
+    assert target.read_bytes() == b"server:\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permissions")
+def test_create_file_sets_the_mode_regardless_of_umask(tmp_path):
+    old_umask = os.umask(0o077)
+    try:
+        target = tmp_path / "opendkim-unbound.conf"
+        system.create_file(target, b"server:\n", mode=0o644)
+    finally:
+        os.umask(old_umask)
+    assert stat.S_IMODE(target.stat().st_mode) == 0o644
+
+
+def test_create_file_sets_the_mode_on_the_open_descriptor(tmp_path, monkeypatch):
+    calls = []
+    real_fchmod = os.fchmod
+    monkeypatch.setattr(system.os, "fchmod", lambda fd, mode: calls.append(mode) or real_fchmod(fd, mode))
+    monkeypatch.setattr(system.os, "chmod", lambda *args: pytest.fail("chmod by name must not be used"))
+    system.create_file(tmp_path / "opendkim-unbound.conf", b"server:\n", mode=0o644)
+    assert calls == [0o644]
+
+
+class FailingHandle:
+    """Stands in for the file object of create_file(): writing raises `error`."""
+
+    def __init__(self, handle, error):
+        self.handle, self.error = handle, error
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self.handle.close()
+
+    def fileno(self):
+        return self.handle.fileno()
+
+    def write(self, data):
+        raise self.error
+
+
+def fail_writing(monkeypatch, error):
+    real_fdopen = os.fdopen
+    monkeypatch.setattr(system.os, "fdopen", lambda fd, mode: FailingHandle(real_fdopen(fd, mode), error))
+
+
+def disk_full():
+    return OSError(errno.ENOSPC, "No space left on device")
+
+
+def test_create_file_removes_the_file_when_writing_fails(tmp_path, monkeypatch):
+    target = tmp_path / "opendkim-unbound.conf"
+    error = disk_full()
+    fail_writing(monkeypatch, error)
+    with pytest.raises(OSError) as raised:
+        system.create_file(target, b"server:\n")
+    assert raised.value is error and not target.exists()
+
+
+def test_create_file_cleans_up_after_ctrl_c_without_hiding_it(tmp_path, monkeypatch):
+    target = tmp_path / "opendkim-unbound.conf"
+    fail_writing(monkeypatch, KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt):
+        system.create_file(target, b"server:\n")
+    assert not target.exists()
+
+
+def test_create_file_closes_the_descriptor_when_fdopen_fails(tmp_path, monkeypatch):
+    target = tmp_path / "opendkim-unbound.conf"
+    opened = []
+    real_open = os.open
+    monkeypatch.setattr(system.os, "open", lambda *args: opened.append(real_open(*args)) or opened[-1])
+    monkeypatch.setattr(system.os, "fdopen", lambda fd, mode: (_ for _ in ()).throw(OSError("fdopen failed")))
+    with pytest.raises(OSError, match="fdopen failed"):
+        system.create_file(target, b"server:\n")
+    assert not target.exists()
+    with pytest.raises(OSError):                                     # already closed
+        os.fstat(opened[0])
+
+
+def test_create_file_keeps_the_original_error_when_cleanup_fails(tmp_path, monkeypatch):
+    target = tmp_path / "opendkim-unbound.conf"
+    error = disk_full()
+    fail_writing(monkeypatch, error)
+    real_unlink = type(target).unlink
+
+    def refuse_unlink(path, *args, **kwargs):
+        if path == target:
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(type(target), "unlink", refuse_unlink)
+    with pytest.raises(DmarcLabError) as raised:
+        system.create_file(target, b"server:\n")
+    message = str(raised.value)
+    assert "No space left on device" in message                     # the original error comes first
+    assert f"{target} nije uklonjena" in message and "uklonite je ručno" in message
+    assert raised.value.__cause__ is error and target.exists()
+
+
+def test_create_file_adds_a_note_to_ctrl_c_when_cleanup_fails(tmp_path, monkeypatch):
+    target = tmp_path / "opendkim-unbound.conf"
+    fail_writing(monkeypatch, KeyboardInterrupt())
+    monkeypatch.setattr(type(target), "unlink", lambda path, *args, **kwargs: (_ for _ in ()).throw(
+        PermissionError(errno.EACCES, "Permission denied")))
+    with pytest.raises(KeyboardInterrupt) as raised:
+        system.create_file(target, b"server:\n")
+    assert any("uklonite je ručno" in note for note in raised.value.__notes__)
+
+
+def test_remove_created_file_removes_only_the_file_it_created(tmp_path):
+    target = tmp_path / "opendkim-unbound.conf"
+    created = system.create_file(target, b"server:\n")
+    system.remove_created_file(created)
+    assert not target.exists()
+    system.remove_created_file(created)                             # already gone: nothing to do
+
+
+@pytest.mark.parametrize("change", ["edited", "replaced"])
+def test_remove_created_file_refuses_a_file_changed_since(tmp_path, change):
+    target = tmp_path / "opendkim-unbound.conf"
+    created = system.create_file(target, b"server:\n")
+    if change == "edited":
+        target.write_bytes(b"someone else's content\n")
+    else:
+        (tmp_path / "other").write_bytes(b"server:\n")              # exists alongside: another inode
+        (tmp_path / "other").replace(target)                        # same content, another file
+    with pytest.raises(DmarcLabError, match="nije uklonjena"):
+        system.remove_created_file(created)
+    assert target.exists()
+
+
+@pytest.mark.parametrize(("expected_active", "listening", "level"), [
+    (True, True, system.OK),
+    (True, False, system.ERROR),
+    (False, False, system.INFO),          # opendkim not listed as active: only informational
+])
+def test_opendkim_listener_line(monkeypatch, cfg, expected_active, listening, level):
+    from dataclasses import replace
+
+    sender = cfg.vms["sender"]
+    others = tuple(name for name in sender.services_active if name != "opendkim")
+    active = (*others, "opendkim") if expected_active else others
+    monkeypatch.setattr(system, "port_open", lambda ip, port, timeout=3: listening)
+    line = system._opendkim_listener_line(replace(sender, services_active=active))
+    assert line.level == level and "127.0.0.1:8891" in line.message
+
+
+def test_status_port_matches_the_dkim_milter_port():
+    from dmarclab import dkim
+
+    assert system.OPENDKIM_MILTER_PORT == dkim.MILTER_PORT

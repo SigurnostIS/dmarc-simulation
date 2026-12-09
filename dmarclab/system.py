@@ -294,6 +294,8 @@ def status(cfg: LabConfig) -> list[StatusLine]:
         if vm.is_mail_server:
             lines.extend(_milter_lines())
             lines.append(_opendkim_listener_line(vm))
+            if vm.role == "receiver":
+                lines.append(_opendmarc_listener_line(vm))
     elif identity is not None:
         lines.append(StatusLine(INFO, "Servisi", "Provjera servisa preskočena jer uloga stroja nije potvrđena."))
 
@@ -334,15 +336,25 @@ def _service_lines(active: tuple[str, ...], inactive: tuple[str, ...]) -> list[S
 
 
 OPENDKIM_MILTER_PORT = 8891   # same as dkim.MILTER_PORT (system must not import dkim)
+OPENDMARC_MILTER_PORT = 8893  # same as dmarc.MILTER_PORT
 
 
 def _opendkim_listener_line(vm: VmConfig) -> StatusLine:
     """Is the OpenDKIM milter reachable where Postfix expects it (127.0.0.1:8891)?"""
-    listening = port_open("127.0.0.1", OPENDKIM_MILTER_PORT, timeout=1)
-    text = f"milter na 127.0.0.1:{OPENDKIM_MILTER_PORT}: {'sluša' if listening else 'ne sluša'}"
-    if "opendkim" in vm.services_active:
-        return StatusLine(OK if listening else ERROR, "OpenDKIM", text)
-    return StatusLine(INFO, "OpenDKIM", f"{text} (opendkim još nije označen kao aktivan u lab.toml)")
+    return _listener_line(vm, "opendkim", "OpenDKIM", OPENDKIM_MILTER_PORT)
+
+
+def _opendmarc_listener_line(vm: VmConfig) -> StatusLine:
+    """Receiver only: is the OpenDMARC milter reachable at 127.0.0.1:8893?"""
+    return _listener_line(vm, "opendmarc", "OpenDMARC", OPENDMARC_MILTER_PORT)
+
+
+def _listener_line(vm: VmConfig, service: str, label: str, port: int) -> StatusLine:
+    listening = port_open("127.0.0.1", port, timeout=1)
+    text = f"milter na 127.0.0.1:{port}: {'sluša' if listening else 'ne sluša'}"
+    if service in vm.services_active:
+        return StatusLine(OK if listening else ERROR, label, text)
+    return StatusLine(INFO, label, f"{text} ({service} još nije označen kao aktivan u lab.toml)")
 
 
 def _milter_lines() -> list[StatusLine]:

@@ -296,3 +296,27 @@ def test_status_port_matches_the_dkim_milter_port():
     from dmarclab import dkim
 
     assert system.OPENDKIM_MILTER_PORT == dkim.MILTER_PORT
+
+
+@pytest.mark.parametrize(("listed_active", "listening", "level"), [
+    (True, True, system.OK),
+    (True, False, system.ERROR),
+    (False, True, system.INFO),           # opendmarc still listed as inactive in lab.toml (until R6)
+    (False, False, system.INFO),
+])
+def test_opendmarc_listener_line(monkeypatch, cfg, listed_active, listening, level):
+    from dataclasses import replace
+
+    receiver = cfg.vms["receiver"]
+    active = (*receiver.services_active, "opendmarc") if listed_active else receiver.services_active
+    ports = []
+    monkeypatch.setattr(system, "port_open", lambda ip, port, timeout=3: ports.append(port) or listening)
+    line = system._opendmarc_listener_line(replace(receiver, services_active=active))
+    assert line.level == level and line.category == "OpenDMARC" and "127.0.0.1:8893" in line.message
+    assert ports == [8893]
+
+
+def test_status_port_matches_the_dmarc_milter_port():
+    from dmarclab import dmarc
+
+    assert system.OPENDMARC_MILTER_PORT == dmarc.MILTER_PORT

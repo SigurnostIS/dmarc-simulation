@@ -171,7 +171,12 @@ def cmd_dkim_configure(cfg: LabConfig, args: argparse.Namespace) -> int:
         dkim.check_sender_key_ready(cfg)
         print("Ključ je spreman: isti javni ključ objavljen je u DNS-u.")
 
-    change = dkim.plan_opendkim_config(cfg, vm.role)
+    if args.remove_ar and vm.role != "receiver":
+        raise DmarcLabError("--remove-ar je dopušten samo na Receiveru.")
+    change = dkim.plan_opendkim_config(cfg, vm.role, remove_ar=args.remove_ar)
+    if vm.role == "receiver" and dkim.remove_ar_active(change.new_text):
+        print("Zaštita od lažnih Authentication-Results zaglavlja (RemoveARFrom, RemoveARAll) je uključena; "
+              "djelovanje dokazuje tek scenarij S7.")
     unbound = dkim.plan_unbound_config()
     active, enabled = system.service_state(dkim.SERVICE)
     print(f"Konfiguracija: {change.path} i {unbound.path} (uloga: {vm.role}, servis opendkim: {active}, {enabled})")
@@ -428,6 +433,9 @@ def build_parser() -> argparse.ArgumentParser:
         "configure", help="konfiguriraj i pokreni opendkim za ulogu ovog stroja (sudo; zadano: samo prikaz)")
     configure.add_argument("--apply", action="store_true",
                            help="stvarno primijeni izmjenu i pokreni opendkim (potrebna potvrda)")
+    configure.add_argument("--remove-ar", action="store_true",
+                           help="samo Receiver: uklanjaj dolazna Authentication-Results zaglavlja s imenom "
+                                "Receivera (RemoveARFrom, RemoveARAll); tek nakon osnovnog mjerenja S7")
     configure.set_defaults(func=cmd_dkim_configure)
 
     dkim_publish = dkim_commands.add_parser(

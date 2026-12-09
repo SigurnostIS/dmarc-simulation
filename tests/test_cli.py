@@ -262,10 +262,13 @@ def test_dkim_export_writes_only_the_public_record(sender_keys, monkeypatch, tmp
 def opendkim_vm(monkeypatch):
     """Run as root on a VM of the chosen role; planning, checks and apply are stand-ins."""
     state = {"role": "receiver", "changed": True, "unbound": "missing", "service": ("inactive", "disabled"),
-             "applied": [], "key_checked": [], "lookups": []}
+             "applied": [], "key_checked": [], "lookups": [], "remove_ar": []}
 
-    def plan(cfg, role):
+    def plan(cfg, role, remove_ar=False):
+        state["remove_ar"].append(remove_ar)
         new = "Mode v\n" if state["changed"] else "old\n"
+        if remove_ar:
+            new += "RemoveARFrom mail.primatelj.test\nRemoveARAll yes\n"
         return cli.dkim.ConfigChange(Path("/etc/opendkim.conf"), "old\n", new)
 
     def plan_unbound():
@@ -525,3 +528,19 @@ def test_dmarc_configure_refuses_outside_the_receiver(monkeypatch, capsys):
     monkeypatch.setattr(cli.dmarc, "check_unit", lambda: pytest.fail("must not run"))
     assert cli.main(["dmarc", "configure"]) == cli.EXIT_ERROR
     assert "receiver" in capsys.readouterr().err
+
+
+def test_dkim_configure_remove_ar_only_on_the_receiver(opendkim_vm, capsys):
+    assert cli.main(["dkim", "configure", "--remove-ar"]) == cli.EXIT_OK
+    out = capsys.readouterr().out
+    assert "+RemoveARFrom mail.primatelj.test" in out and "+RemoveARAll yes" in out and "S7" in out
+    assert opendkim_vm["remove_ar"] == [True] and opendkim_vm["applied"] == []
+
+    opendkim_vm["role"] = "sender"
+    assert cli.main(["dkim", "configure", "--remove-ar"]) == cli.EXIT_ERROR
+    assert "samo na Receiveru" in capsys.readouterr().err and opendkim_vm["remove_ar"] == [True]
+
+
+def test_dkim_configure_without_remove_ar_does_not_ask_for_it(opendkim_vm, capsys):
+    assert cli.main(["dkim", "configure"]) == cli.EXIT_OK
+    assert opendkim_vm["remove_ar"] == [False] and "RemoveAR" not in capsys.readouterr().out

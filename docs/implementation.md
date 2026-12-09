@@ -82,8 +82,8 @@ samo u izoliranom laboratoriju.
 ### Tumačenje izlaza naredbe `status`
 
 - **OK** – stanje je očekivano.
-- **INFO** – informacija, nije greška. Primjeri: OpenDKIM i OpenDMARC su u
-  ovoj fazi namjerno zaustavljeni; SPF, DKIM i DMARC zapisi još nisu objavljeni.
+- **INFO** – informacija, nije greška. Primjeri: OpenDMARC je u ovoj fazi
+  namjerno zaustavljen (do faze 4); SPF, DKIM i DMARC zapisi još nisu objavljeni.
 - **UPOZORENJE** – uloga stroja nije potvrđena (ime ili IP adresa ne
   odgovaraju `lab.toml`). Provjera servisa se tada preskače.
 - **GREŠKA** – nešto što bi trebalo raditi ne radi.
@@ -463,9 +463,10 @@ upravljaju servisom.
 ### Stanje
 
 `status` na Senderu i Receiveru prikazuje redak „OpenDKIM“ (sluša li milter
-na `127.0.0.1:8891`). Dok je `opendkim` u `lab.toml` naveden kao neaktivan,
-redak je INFO; nakon provjere u laboratoriju `opendkim` se premješta u
-`services_active` i redak postaje OK ili GREŠKA.
+na `127.0.0.1:8891`). Nakon provjere faze 3 u laboratoriju `opendkim` je u
+`lab.toml` naveden u `services_active` (Sender i Receiver), pa je taj redak
+OK ili GREŠKA, a servis mora biti aktivan. Da je naveden kao neaktivan,
+redak bi bio samo INFO.
 
 ### Provjera faze 3 u laboratoriju
 
@@ -552,9 +553,10 @@ prikazuje što će dodati. Ne uklanjati tu konfiguraciju: bez nje provjera
 DKIM-a na Receiveru, `opendkim-testkey` i `dkim configure` opet ne vide
 ključ (potpisivanje samo po sebi ne treba DNS).
 
-Nakon uspješne provjere u `lab.toml` se `opendkim` premješta iz
-`services_inactive` u `services_active` (Sender i Receiver); to je zaseban
-commit nakon provjere.
+Nakon uspješne provjere u laboratoriju (`key OK` i `dkim=pass` na oba VM-a,
+smoke-test dozvola privremenih datoteka 755/644 prošao na Linuxu) `opendkim` je
+u `lab.toml` premješten iz `services_inactive` u `services_active` (Sender i
+Receiver). OpenDMARC ostaje u `services_inactive` do faze 4.
 
 Jedinični testovi (Windows): `python -m pytest` – 206 prolaza, 1 preskočen
 (provjera POSIX dozvola, koja se na Windowsu ne može izvesti). Testovi koji

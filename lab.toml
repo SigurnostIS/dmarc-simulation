@@ -29,17 +29,17 @@ ip = "192.168.50.10"
 domain = "tvrtka.test"
 mail_users = ["zaposlenik", "direktor", "reports"]
 # Servisi koji moraju biti aktivni u ovoj fazi projekta.
-services_active = ["postfix", "dovecot"]
+services_active = ["postfix", "dovecot", "opendkim"]
 # Servisi koji su instalirani, ali namjerno zaustavljeni u ovoj fazi.
-services_inactive = ["opendkim"]
+services_inactive = []
 
 [vms.receiver]
 hostname = "mail.primatelj.test"
 ip = "192.168.50.20"
 domain = "primatelj.test"
 mail_users = ["korisnik"]
-services_active = ["postfix", "dovecot", "named", "mariadb"]
-services_inactive = ["opendkim", "opendmarc"]
+services_active = ["postfix", "dovecot", "named", "mariadb", "opendkim"]
+services_inactive = ["opendmarc"]
 
 [vms.tester]
 hostname = "tester.primatelj.test"

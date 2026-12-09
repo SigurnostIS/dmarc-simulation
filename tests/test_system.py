@@ -279,13 +279,14 @@ def test_remove_created_file_refuses_a_file_changed_since(tmp_path, change):
 @pytest.mark.parametrize(("expected_active", "listening", "level"), [
     (True, True, system.OK),
     (True, False, system.ERROR),
-    (False, False, system.INFO),          # Phase 3 not applied yet: only informational
+    (False, False, system.INFO),          # opendkim not listed as active: only informational
 ])
 def test_opendkim_listener_line(monkeypatch, cfg, expected_active, listening, level):
     from dataclasses import replace
 
     sender = cfg.vms["sender"]
-    active = (*sender.services_active, "opendkim") if expected_active else sender.services_active
+    others = tuple(name for name in sender.services_active if name != "opendkim")
+    active = (*others, "opendkim") if expected_active else others
     monkeypatch.setattr(system, "port_open", lambda ip, port, timeout=3: listening)
     line = system._opendkim_listener_line(replace(sender, services_active=active))
     assert line.level == level and "127.0.0.1:8891" in line.message

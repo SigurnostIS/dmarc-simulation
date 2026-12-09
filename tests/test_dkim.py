@@ -588,6 +588,38 @@ def test_candidate_check_uses_the_new_unbound_file_not_the_live_one(opendkim_hos
     assert resolver[0] != "/etc/opendkim-unbound.conf" and unbound_text == UNBOUND_BLOCK
 
 
+@pytest.mark.parametrize("check", ["opendkim -n", "opendkim-testkey"])
+def test_both_candidate_checks_use_files_readable_after_userid_switch(monkeypatch, check):
+    """opendkim -n and opendkim-testkey get the same folder 755 / files 644, whatever the umask."""
+    chmods = []
+    real_chmod = os.chmod
+    monkeypatch.setattr(dkim.os, "chmod", lambda path, mode: chmods.append((Path(path), mode)) or real_chmod(path, mode))
+    seen = {}
+
+    def inspect(config):
+        text = config.read_text(encoding="utf-8")
+        unbound_file = Path(next(line.split(None, 1)[1] for line in text.splitlines()
+                                 if line.startswith("ResolverConfiguration")))
+        seen.update(folder=config.parent, files=[config, unbound_file])
+        if sys.platform != "win32":                                  # what OpenDKIM would actually see
+            seen["modes"] = [stat.S_IMODE(p.stat().st_mode) for p in (config.parent, config, unbound_file)]
+        return "key OK"
+
+    cfg, change, unbound = candidate("receiver")
+    if check == "opendkim -n":
+        monkeypatch.setattr(dkim, "check_config", inspect)
+        dkim.validate_candidate(change, unbound)
+    else:
+        monkeypatch.setattr(dkim, "run_key_lookup", lambda cfg, role, config: inspect(config))
+        dkim.check_candidate_key_lookup(cfg, "receiver", change, unbound)
+
+    folder = seen["folder"]
+    assert sorted(chmods) == sorted([(folder, 0o755), *((path, 0o644) for path in seen["files"])])
+    assert all(path.parent == folder for path in seen["files"]) and not folder.exists()
+    if sys.platform != "win32":
+        assert seen["modes"] == [0o755, 0o644, 0o644]
+
+
 def test_live_lookup_runs_last_and_a_failure_undoes_everything(opendkim_host, tmp_path):
     unbound_path = tmp_path / "opendkim-unbound.conf"
     seen = []

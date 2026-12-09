@@ -15,7 +15,8 @@ import re
 import shutil
 import stat
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -497,14 +498,14 @@ def validate_candidate(change: ConfigChange, unbound: ConfigChange | None = None
     With `unbound`, the candidate's ResolverConfiguration names a temporary
     copy of the NEW Unbound file, which may not exist on the VM yet.
     """
-    with tempfile.TemporaryDirectory() as tmp:
-        candidate = Path(tmp) / change.path.name
+    with _readable_temp_dir() as folder:
+        candidate = folder / change.path.name
         text = change.new_text
         if unbound is not None:
-            unbound_file = Path(tmp) / unbound.path.name
-            unbound_file.write_text(unbound.new_text, encoding="utf-8", newline="\n")
+            unbound_file = folder / unbound.path.name
+            _write_readable(unbound_file, unbound.new_text)
             text = _point_resolver_to(text, unbound_file)
-        candidate.write_text(text, encoding="utf-8", newline="\n")
+        _write_readable(candidate, text)
         check_config(candidate)
 
 
@@ -673,13 +674,10 @@ def check_candidate_key_lookup(cfg: LabConfig, role: str, change: ConfigChange, 
     """Run run_key_lookup() on the NEW opendkim.conf and Unbound file before anything is written.
 
     Both candidates go into a temporary folder that is readable by everyone
-    (folder 755, files 644): opendkim-testkey may switch to the configured
-    UserID (opendkim) and must still be able to read them. They hold no
-    secret: only option values and the path of the private key.
+    (see _readable_temp_dir). They hold no secret: only option values and
+    the path of the private key.
     """
-    with tempfile.TemporaryDirectory(prefix="dmarclab-dkim-") as tmp:
-        folder = Path(tmp)
-        os.chmod(folder, 0o755)
+    with _readable_temp_dir() as folder:
         unbound_file = folder / UNBOUND_CONFIG_PATH.name
         config_file = folder / CONFIG_PATH.name
         _write_readable(unbound_file, unbound.new_text)
@@ -687,9 +685,27 @@ def check_candidate_key_lookup(cfg: LabConfig, role: str, change: ConfigChange, 
         return run_key_lookup(cfg, role, config_file)
 
 
+# Candidate files for opendkim -n and opendkim-testkey: OpenDKIM may switch to
+# the configured UserID (opendkim) and must still be able to read them, so the
+# folder is 755 and the files 644 whatever the umask. Both checks use these two
+# helpers, so their permissions cannot drift apart.
+TEMP_DIR_MODE = 0o755
+TEMP_FILE_MODE = 0o644
+
+
+@contextmanager
+def _readable_temp_dir() -> Iterator[Path]:
+    """A temporary folder (TEMP_DIR_MODE) that is removed with everything in it afterwards."""
+    with tempfile.TemporaryDirectory(prefix="dmarclab-dkim-") as tmp:
+        folder = Path(tmp)
+        os.chmod(folder, TEMP_DIR_MODE)
+        yield folder
+
+
 def _write_readable(path: Path, text: str) -> None:
+    """Write a candidate file with TEMP_FILE_MODE."""
     path.write_text(text, encoding="utf-8", newline="\n")
-    os.chmod(path, 0o644)
+    os.chmod(path, TEMP_FILE_MODE)
 
 
 def _point_resolver_to(text: str, unbound_file: Path) -> str:

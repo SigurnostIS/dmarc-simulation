@@ -2,11 +2,14 @@
 
 Ovaj dokument je predaja za **Člana 4 (izvještavanje i analiza)**.
 
-**Stanje:**
+**Stanje (10. 12. 2026.):**
 - Naredbe `dmarc db-setup`, `dmarc import` i `dmarc report` su
-  implementirane i jedinično testirane na Windowsu. **U laboratoriju još
-  nisu izvedene.**
-- Iz read-only provjera Receivera (koraci 0–0f) poznato je:
+  implementirane, jedinično testirane i **izvedene na Receiveru za seriju
+  `none-r-0`**. Rezultati su u odjeljku „Izmjereni rezultati R5“.
+- **Nisu još izvedene** serije za `p=quarantine`, `p=reject` i strože
+  usklađivanje, ni usporedba prije i poslije optimizacije.
+- Prije izvođenja, iz read-only provjera Receivera (koraci 0–0f), bilo je
+  poznato:
   - MariaDB 10.11 je aktivan;
   - baza i korisnik `opendmarc` ne postoje;
   - `dbc_install='false'`;
@@ -34,6 +37,68 @@ uspio jer baza još nije postojala, pa je arhiva sačuvana. Kopija je u
 `results/opendmarc-before-db.txt`.
 
 dmarclab `opendmarc-importstats` nikad ne poziva. Ne pokrećite ga ručno.
+
+## Izmjereni rezultati R5 (serija `none-r-0`)
+
+Izvedeno na Receiveru; rezultate je javio korisnik, a XML je u
+`results/reports/none-r-0/` (izvan Gita, u zajedničkoj mapi).
+
+| Korak | Rezultat |
+|---|---|
+| `dmarc db-setup` (dry-run, pa `--apply`) | uspješno: baza i korisnik `opendmarc` stvoreni, tablice iz sheme paketa učitane, prijava kao `opendmarc` uspjela |
+| `dmarc import … opendmarc.dat.OLD.6073 --series none-r-0 --apply` | uvezeno točno 7 zapisa; poruka u bazi 0 → 7; kopija `/var/lib/opendmarc/archive/none-r-0.dat` |
+| SHA-256 izvornika prije i nakon uvoza | jednak: `2ec8909c44e960e573dde19608f78055ddb43d005b28d76b561a8e6b72ec08ec`; arhiva je sačuvana |
+| `dmarc report --series none-r-0 --interval 172800 --copy-to … --apply` | `opendmarc-reports --test` izradio je jedan XML bez slanja e-pošte; provjera baze prije i poslije i provjera laboratorijskih podataka prošle su; datoteka je kopirana |
+| Datoteka | `primatelj.test!tvrtka.test!1796685496!1796858296.xml` (obični XML, 6093 B, 7 `<record>`, SHA-256 kopije na hostu `4f05956ce58183eb5aeba11f82b12cf3ccf6ebe9c40d363bc312118da357719c`) |
+| Neovisna provjera | parsirano standardnom bibliotekom Pythona; korijenski element `feedback` |
+
+Time je potvrđeno:
+- `opendmarc-import --input=` radi s instaliranom verzijom;
+- za ovu arhivu svaki `job` dao je točno jedan redak u `messages`;
+- `--interval 172800` obuhvatio je svih 7 poruka;
+- `--test` nije promijenio broj poruka ni `lastsent` (inače bi naredba
+  javila grešku).
+
+Prema XML-u izvještaj pokriva razdoblje od 2026-12-07 23:18:16 do
+2026-12-09 23:18:16 UTC (`date_range`, vrijeme sata Receivera).
+
+Ponašanje `opendmarc-import` kod duplikata i dalje NIJE PROVJERENO (nije
+ni pokušano, jer ga dmarclab sprječava).
+
+### Opažanja u dmarcianu (ručni upload, XML-to-Human Converter)
+
+| Prikaz | Vrijednost |
+|---|---|
+| Valjanost | `Valid XML` |
+| Ukupno poruka | 7 |
+| DMARC compliance | 28,57 % (2/7) |
+| SPF compliance | 14,29 % (1/7) |
+| DKIM compliance | 28,57 % (2/7) |
+| Kategorija `Forwarders / Illegitimate data` | svih 7 poruka |
+| Kategorija `DMARC Capable` | `NO DATA TO DISPLAY` |
+| Izvorne IP adrese | `192.168.50.10` i `192.168.50.30`, s različitim SPF i DKIM rezultatima |
+| Detalji (hover) | `Override Reason: local_policy`, `Override Comment: arc=fail` |
+
+**Kako tumačiti ova opažanja.** To je prikaz i klasifikacija dmarciana, a
+ne apsolutna istina o pojedinim scenarijima.
+
+- **Postoci odgovaraju XML-u.** U `policy_evaluated` dva od sedam redaka
+  imaju `dkim=pass`, a jedan od njih i `spf=pass`. To daje 2/7 za DMARC i
+  DKIM te 1/7 za SPF.
+- **„Illegitimate data“ ne znači da je svih 7 poruka palo na DMARC.** Dvije
+  poruke su prema XML-u DMARC usklađene. Kategorija je dmarcianova
+  procjena izvora: privatne laboratorijske adrese bez poznatog
+  pošiljatelja ili usluge nemaju gdje drugdje biti razvrstane. Isto vrijedi
+  za prazno `DMARC Capable`.
+- **`local_policy` / `arc=fail`** OpenDMARC 1.4 upisuje u `reason` svakog
+  retka. U laboratoriju nema ARC zaglavlja. Uz `p=none` je
+  `disposition=none` u svim recima, pa ovo nije stvarno nadjačavanje
+  politike, nego napomena OpenDMARC-a.
+- **Redak u agregiranom XML-u ne može se pouzdano povezati sa S1–S7.** Nema
+  Message-ID-a ni queue ID-a, a retci s istom IP adresom i istim
+  rezultatima izgledaju jednako. Povezivanje sa scenarijima radi se preko
+  HistoryFilea (`job`) i `mail.log`, a ne preko dmarciana. Vidi
+  [scenarios.md](scenarios.md), „Izmjereni rezultati“.
 
 ## Kako nastaju izvještaji
 
@@ -155,10 +220,11 @@ Sadržaj arhive (iz kopije na hostu) je 7 zapisa:
 | 7A8B3404BA | S3 |
 | 87946404D2 | S4 |
 | C759D404BC | S5 |
-| B3A05404A0 | S7, osnovno mjerenje |
-| A886F404BA | S7, nakon zaštite |
+| B3A05404A0 | S7, 1. slanje (21:07 UTC) |
+| A886F404BA | S7, 2. slanje (21:55 UTC) |
 
-S6 nije u arhivi.
+S6 nije u arhivi. Stanje zaštite (`--remove-ar`) pri pojedinom slanju S7
+nije zabilježeno u `results/`.
 
 **Što naredba radi:**
 - Izvornu arhivu samo čita: ne mijenja je, ne premješta i ne briše.
@@ -189,10 +255,11 @@ Ako broj nakon uvoza ne odgovara, ili `opendmarc-import` vrati grešku:
 - djelomično uvezene oznake u bazi blokiraju ponovni pokušaj;
 - stanje se tada provjerava ručno, zajedno.
 
-**NIJE PROVJERENO:**
-- da `opendmarc-import` za svaki `job` dodaje točno jedan redak u
-  `messages` (provjera broja to otkriva, ali ne popravlja);
-- da `--input=` radi kako kaže ispis pomoći skripte.
+**Provjereno na seriji `none-r-0`:**
+- `--input=` radi;
+- 7 zapisa dalo je točno 7 redaka u `messages`.
+
+Za druge arhive to se i dalje provjerava brojem poruka nakon svakog uvoza.
 
 ### 4. XML izvještaji bez slanja: `dmarc report`
 
@@ -242,12 +309,13 @@ PROVJERENO. Vrijednost se bira prema rasponu iz probnog prikaza, npr.
 
    Ako ijedna provjera ne prođe, ništa se ne kopira.
 
-**NIJE PROVJERENO:**
-- imena i oblik datoteka koje `opendmarc-reports --test` ostavlja (skripta
-  koristi `IO::Compress::Zip`);
-- otvara li `--test` ipak SMTP vezu prema 127.0.0.1:25 (skripta stvara
-  `Net::SMTP` objekt prije petlje izvještaja). Slanje ne bi smjelo
-  nastati, a provjerava se u `mail.log`.
+**Provjereno na seriji `none-r-0`:** `--test` ostavlja jedan obični XML
+po domeni, imena `<reporter>!<domena>!<početak>!<kraj>.xml`.
+
+**NIJE PROVJERENO:** otvara li `--test` ipak SMTP vezu prema
+127.0.0.1:25. Skripta stvara `Net::SMTP` objekt prije petlje izvještaja.
+Izvještaj e-poštom nije poslan, ali sama veza nije provjerena u
+`mail.log`.
 
 ### 5. Kopija za dmarcian (ručno, na hostu)
 
@@ -317,15 +385,26 @@ Usporedba `r` i `s` ima smisla samo uz S8, jer S1–S7 koriste točno
 
 ## Predaja Članu 4
 
-Član 4 preuzima, uz dogovor s Članom 2:
-1. **Bazu:** pokreće `dmarc db-setup`, prvo bez `--apply`.
-2. **Uvoz:** pokreće `dmarc import` za `none-r-0` i kasnije serije. Rotaciju
-   prvo treba izmjeriti, u dogovoru s Članom 3, koji šalje poruke.
-3. **XML:** pokreće `dmarc report` s `--test` i provjerom te kopira datoteke
-   u `results/reports/`.
-4. **dmarcian:** ručno učitava provjerene datoteke.
-5. **Analizu:** analizira i uspoređuje serije, piše završni izvještaj i
-   zaključke.
+**Gotovo** (Član 2, 10. 12. 2026.):
+- baza i korisnik;
+- uvoz serije `none-r-0`;
+- XML za `none-r-0` i njegov upload u dmarcian.
 
-Član 2 je pripremio konfiguraciju (HistoryFile u R2) i naredbe R5. Baza,
-uvoz i izvještaji u laboratoriju još nisu izvedeni.
+**Ne ponavljati.** `db-setup --apply` i uvoz `none-r-0` su izvedeni.
+Ponovni pokušaj naredbe će odbiti, ali ih nema razloga pokretati.
+Read-only provjera stanja:
+- `sudo python3 -B -m dmarclab dmarc db-setup` (bez `--apply`) završava
+  porukom „Greška: MariaDB: baza opendmarc i korisnik opendmarc već
+  postoji…“ i ništa ne mijenja. To je očekivano;
+- `sudo cat /var/lib/opendmarc/archive/imported.txt` prikazuje uvezene
+  serije.
+
+Član 4 preuzima, uz dogovor s Članom 3, koji šalje poruke:
+1. **Rotaciju HistoryFilea:** izmjeriti je na kraju serije `none-r` (vidi
+   „Buduće serije“).
+2. **Uvoz** sljedećih serija (`none-r`, `quarantine-r`, `reject-r`,
+   `reject-s`) s `dmarc import`, svaku pod novim nazivom.
+3. **XML** za svaku seriju s `dmarc report` (uvijek `--test`), kopija u
+   `results/reports/<serija>/` i ručni upload u dmarcian.
+4. **Analizu i usporedbu** serija prije i poslije optimizacije te završni
+   izvještaj i zaključke.

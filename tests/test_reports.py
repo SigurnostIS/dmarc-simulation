@@ -1,5 +1,7 @@
 import os
 import stat
+from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 
@@ -481,3 +483,139 @@ def test_apply_import_refuses_when_the_database_changed_after_the_check(history,
     monkeypatch.setattr(system, "run", lambda *a, **k: pytest.fail("must not import"))
     with pytest.raises(reports.ReportsError, match="promijenio se od provjere"):
         reports.apply_import(plan, folder / "archive", folder / "archive" / "imported.txt")
+
+
+# --- dmarc report ---------------------------------------------------------------------------------
+
+LAB_XML = b"""<?xml version="1.0" encoding="UTF-8" ?>
+<feedback>
+  <report_metadata><org_name>primatelj.test</org_name><email>postmaster@mail.primatelj.test</email>
+    <report_id>1</report_id></report_metadata>
+  <policy_published><domain>tvrtka.test</domain><p>none</p></policy_published>
+  <record><row><source_ip>192.168.50.30</source_ip><count>1</count></row>
+    <identifiers><header_from>tvrtka.test</header_from></identifiers>
+    <auth_results><spf><domain>tvrtka.test</domain><result>fail</result></spf></auth_results></record>
+</feedback>
+"""
+
+
+def test_lab_report_xml_passes():
+    assert reports.xml_problems("r.xml", LAB_XML) == []
+
+
+@pytest.mark.parametrize("old, new, expected", [
+    (b"<domain>tvrtka.test</domain><p>", b"<domain>example.com</domain><p>", "example.com"),
+    (b"192.168.50.30", b"8.8.8.8", "8.8.8.8"),
+    (b"postmaster@mail.primatelj.test", b"postmaster@gmail.com", "gmail.com"),
+    (b"<header_from>tvrtka.test", b"<header_from>tvrtka.test.example.com", "tvrtka.test.example.com"),
+    (b"<org_name>primatelj.test", b"<org_name>Neka tvrtka d.o.o.", "Neka tvrtka"),
+    (b"<feedback>", b"<!DOCTYPE x [<!ENTITY a 'b'>]><feedback>", "DOCTYPE"),
+    (b"</feedback>", b"", "nije ispravan"),
+])
+def test_report_xml_outside_the_lab_is_refused(old, new, expected):
+    assert any(expected in problem for problem in reports.xml_problems("r.xml", LAB_XML.replace(old, new, 1)))
+
+
+def test_report_xml_with_another_root_is_refused():
+    assert "a ne 'feedback'" in reports.xml_problems("r.xml", b"<html/>")[0]
+
+
+def test_report_files_in_gzip_and_zip_are_checked(tmp_path):
+    import gzip
+    import zipfile
+    (tmp_path / "a.xml.gz").write_bytes(gzip.compress(LAB_XML))
+    with zipfile.ZipFile(tmp_path / "b.zip", "w") as archive:
+        archive.writestr("b.xml", LAB_XML.replace(b"192.168.50.30", b"10.0.0.1"))
+    with zipfile.ZipFile(tmp_path / "c.zip", "w") as archive:
+        archive.writestr("c.exe", b"MZ")
+    (tmp_path / "d.txt").write_text("x")
+    assert reports.report_file_problems(tmp_path / "a.xml.gz") == []
+    assert "10.0.0.1" in reports.report_file_problems(tmp_path / "b.zip")[0]
+    assert "neočekivan sadržaj" in reports.report_file_problems(tmp_path / "c.zip")[0]
+    assert "nepoznata vrsta" in reports.report_file_problems(tmp_path / "d.txt")[0]
+
+
+def test_copy_reports_copies_byte_for_byte_and_never_overwrites(tmp_path):
+    source = tmp_path / "izvor"
+    source.mkdir()
+    report = source / "r.xml"
+    report.write_bytes(LAB_XML)
+    target = tmp_path / "kopija" / "none-r-0"
+    (copied, digest), = reports.copy_reports((report,), target)
+    assert copied.read_bytes() == LAB_XML and report.read_bytes() == LAB_XML and len(digest) == 64
+    with pytest.raises(reports.ReportsError, match="Već postoji"):
+        reports.copy_reports((report,), target)
+    assert report.read_bytes() == LAB_XML
+
+
+def test_copy_reports_checks_every_destination_before_copying_any(tmp_path):
+    first, second = tmp_path / "a.xml", tmp_path / "b.xml"
+    first.write_bytes(LAB_XML)
+    second.write_bytes(LAB_XML)
+    target = tmp_path / "out"
+    target.mkdir()
+    (target / "b.xml").write_bytes(b"staro")
+    with pytest.raises(reports.ReportsError, match="b.xml"):
+        reports.copy_reports((first, second), target)
+    assert not (target / "a.xml").exists() and (target / "b.xml").read_bytes() == b"staro"
+
+
+def test_copy_reports_needs_an_absolute_target(tmp_path):
+    with pytest.raises(reports.ReportsError, match="apsolutna"):
+        reports.copy_reports((), Path("relativno"))
+
+
+@pytest.mark.parametrize("interval", [0, 59, 366 * 86400 + 1])
+def test_report_interval_is_bounded(interval):
+    with pytest.raises(reports.ReportsError):
+        reports.report_command(interval)
+
+
+def test_report_command_always_has_test():
+    assert reports.report_command(86400)[:2] == ["opendmarc-reports", "--test"]
+
+
+SUMMARY = [("7", "2026-12-09 20:14:52", "2026-12-09 21:57:00"),
+           ("tvrtka.test", "mailto:reports@tvrtka.test", "1970-01-01 00:00:01")]
+
+
+def _report_env(monkeypatch, tmp_path, summaries, files=(("r.xml", LAB_XML),), returncode=0):
+    monkeypatch.setattr(reports, "read_db_password", lambda path=None: FAKE_PASSWORD)
+    monkeypatch.setattr(reports, "ensure_private_dir", lambda path: path.mkdir(exist_ok=True))
+    answers = list(summaries)
+    monkeypatch.setattr(reports, "root_query", lambda sql, secret=None, timeout=60: answers.pop(0))
+    calls = []
+
+    def fake_run(args, timeout=15, *, input=None, env=None, cwd=None):
+        calls.append((tuple(args), env, cwd))
+        for name, data in files:
+            (cwd / name).write_bytes(data)
+        return system.CommandResult(tuple(args), returncode, f"ok {FAKE_PASSWORD}", "")
+    monkeypatch.setattr(system, "run", fake_run)
+    return calls
+
+
+def test_run_test_reports_uses_test_mode_in_a_new_folder(monkeypatch, tmp_path):
+    calls = _report_env(monkeypatch, tmp_path, [SUMMARY, SUMMARY])
+    now = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+    run = reports.run_test_reports("none-r-0", 172800, tmp_path / "reports", now)
+    (args, env, cwd), = calls
+    assert args == ("opendmarc-reports", "--test", "--verbose", "--utc", "--interval=172800")
+    assert cwd == tmp_path / "reports" / "none-r-0" / "20261210T120000Z" == run.folder
+    assert env["OPENDMARC_PASSWORD"] == FAKE_PASSWORD and FAKE_PASSWORD not in run.output
+    assert [p.name for p in run.files] == ["r.xml"]
+
+
+def test_run_test_reports_refuses_when_lastsent_changed(monkeypatch, tmp_path):
+    changed = [SUMMARY[0], ("tvrtka.test", "mailto:reports@tvrtka.test", "2026-12-10 12:00:00")]
+    _report_env(monkeypatch, tmp_path, [SUMMARY, changed])
+    with pytest.raises(reports.ReportsError, match="promijenio bazu"):
+        reports.run_test_reports("none-r-0", 172800, tmp_path / "reports")
+
+
+def test_run_test_reports_never_reuses_a_folder(monkeypatch, tmp_path):
+    _report_env(monkeypatch, tmp_path, [SUMMARY, SUMMARY, SUMMARY, SUMMARY])
+    now = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
+    reports.run_test_reports("none-r-0", 172800, tmp_path / "reports", now)
+    with pytest.raises(reports.ReportsError, match="nije moguće stvoriti"):
+        reports.run_test_reports("none-r-0", 172800, tmp_path / "reports", now)

@@ -363,6 +363,53 @@ def cmd_dmarc_import(cfg: LabConfig, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_dmarc_report(cfg: LabConfig, args: argparse.Namespace) -> int:
+    system.require_role(cfg, "receiver")
+    _require_root(f"MariaDB kao root, datoteka {reports.PASSWORD_FILE} i mapa {reports.REPORTS_DIR}")
+    reports.check_series(args.series)
+    command = reports.report_command(args.interval)
+    if args.copy_to is not None and not args.copy_to.is_absolute():
+        raise DmarcLabError(f"--copy-to mora biti apsolutna putanja: {args.copy_to}")
+    summary = reports.db_summary()
+    print(f"Baza: {summary.messages} poruka, od {summary.first} do {summary.last} (vrijeme MariaDB-a).")
+    for domain, uri, lastsent in summary.requests:
+        print(f"  Zahtjev za izvještaj: {domain} -> {uri} (lastsent {lastsent})")
+    if not summary.requests:
+        print("  Nema zahtjeva za izvještaj (tablica requests je prazna).")
+    print(f"Naredba: {' '.join(command)} (lozinka preko {reports.PASSWORD_ENV}, ne u argumentima)")
+    print(f"Radna mapa: {reports.REPORTS_DIR / args.series}/<UTC vrijeme> (nova za svako pokretanje)")
+    print("--test: prema skripti paketa bez slanja e-pošte, uz --keepfiles --noupdate; baza se provjerava "
+          "prije i poslije.")
+    if not args.apply:
+        print("Probni prikaz (dry-run): ništa nije pokrenuto. Za izradu izvještaja pokrenite ponovno s --apply.")
+        return EXIT_OK
+    if not system.confirm("Pokrenuti opendmarc-reports --test (bez slanja)?"):
+        print("Odustano: ništa nije pokrenuto.")
+        return EXIT_ERROR
+    run = reports.run_test_reports(args.series, args.interval)
+    if run.output:
+        print(run.output)
+    print(f"Datoteke u {run.folder}:")
+    for path in run.files:
+        print(f"  {path.name} ({path.stat().st_size} B)")
+    if not run.files:
+        print("  (nema) opendmarc-reports nije izradio nijednu datoteku; provjerite --interval i tablicu requests.")
+        return EXIT_OK
+    problems = [problem for path in run.files for problem in reports.report_file_problems(path)]
+    if problems:
+        print("Provjera NIJE prošla; ništa nije kopirano, datoteke ostaju u radnoj mapi:")
+        for problem in problems:
+            print(f"  - {problem}")
+        return EXIT_ERROR
+    print("Provjera: sve domene su laboratorijske, a sve IP adrese u laboratorijskoj mreži.")
+    if args.copy_to is None:
+        print("Kopija nije tražena (--copy-to).")
+        return EXIT_OK
+    for destination, digest in reports.copy_reports(run.files, args.copy_to):
+        print(f"Kopirano: {destination} (SHA-256 {digest})")
+    return EXIT_OK
+
+
 def _publish_zone_change(
     cfg: LabConfig,
     args: argparse.Namespace,
@@ -535,6 +582,19 @@ def build_parser() -> argparse.ArgumentParser:
     dmarc_import.add_argument("--series", required=True, help="naziv serije mjerenja, npr. none-r-0")
     dmarc_import.add_argument("--apply", action="store_true", help="stvarno uvezi (potrebna potvrda)")
     dmarc_import.set_defaults(func=cmd_dmarc_import)
+
+    dmarc_report = dmarc_commands.add_parser(
+        "report", help="izradi agregirane XML izvještaje s opendmarc-reports --test, bez slanja (samo Receiver, "
+                       "sudo; zadano: samo prikaz)")
+    dmarc_report.add_argument("--series", required=True, help="naziv serije mjerenja, npr. none-r-0")
+    dmarc_report.add_argument("--interval", required=True, type=int,
+                              help="razdoblje izvještaja u sekundama (opendmarc-reports --interval); obavezno")
+    dmarc_report.add_argument("--copy-to", type=Path,
+                              help="apsolutna mapa za kopiju provjerenih datoteka, npr. "
+                                   "/mnt/dmarc/results/reports/none-r-0")
+    dmarc_report.add_argument("--apply", action="store_true",
+                              help="stvarno pokreni opendmarc-reports --test (potrebna potvrda)")
+    dmarc_report.set_defaults(func=cmd_dmarc_report)
 
     postfix_parser = commands.add_parser("postfix", help="povezivanje Postfixa s milterima (Sender i Receiver)")
     postfix_commands = postfix_parser.add_subparsers(dest="postfix_command", required=True, metavar="naredba")

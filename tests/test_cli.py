@@ -612,3 +612,64 @@ def test_import_apply_runs_after_confirmation(import_receiver, monkeypatch, caps
     assert cli.main(["dmarc", "import", "/var/lib/opendmarc/opendmarc.dat.OLD.6073", "--series", "none-r-0",
                      "--apply"]) == 0
     assert "0 -> 2 (+2" in capsys.readouterr().out
+
+
+@pytest.fixture
+def report_receiver(monkeypatch):
+    monkeypatch.setattr(system, "require_role", lambda cfg, *roles: cfg.vms[roles[0]])
+    monkeypatch.setattr(cli, "_running_as_root", lambda: True)
+    summary = cli.reports.DbSummary(7, "2026-12-09 20:14:52", "2026-12-09 21:57:00",
+                                    (("tvrtka.test", "mailto:reports@tvrtka.test", "1970-01-01 00:00:01"),))
+    monkeypatch.setattr(cli.reports, "db_summary", lambda: summary)
+    monkeypatch.setattr(cli.reports, "run_test_reports", lambda *a: pytest.fail("must not run"))
+    monkeypatch.setattr(cli.reports, "copy_reports", lambda *a: pytest.fail("must not copy"))
+
+
+REPORT_ARGS = ["dmarc", "report", "--series", "none-r-0", "--interval", "172800"]
+
+
+@pytest.mark.parametrize("argv", [
+    ["dmarc", "report", "--series", "none-r-0"],
+    ["dmarc", "report", "--interval", "86400"],
+    REPORT_ARGS + ["--no-test"],
+])
+def test_report_requires_series_and_interval_and_has_no_send_option(argv):
+    with pytest.raises(SystemExit):
+        cli.main(argv)
+
+
+def test_report_dry_run_shows_the_range_and_runs_nothing(report_receiver, capsys):
+    assert cli.main(REPORT_ARGS) == 0
+    out = capsys.readouterr().out
+    assert "7 poruka" in out and "opendmarc-reports --test" in out and "--interval=172800" in out
+
+
+def test_report_refuses_a_relative_copy_target(report_receiver, capsys):
+    assert cli.main(REPORT_ARGS + ["--copy-to", "relativno"]) == 1
+    assert "apsolutna" in capsys.readouterr().err
+
+
+def _report_run(monkeypatch, tmp_path, xml):
+    (tmp_path / "r.xml").write_bytes(xml)
+    run = cli.reports.ReportRun(tmp_path, (tmp_path / "r.xml",), "")
+    monkeypatch.setattr(system, "confirm", lambda question: True)
+    monkeypatch.setattr(cli.reports, "run_test_reports", lambda series, interval: run)
+
+
+def test_report_apply_copies_only_checked_files(report_receiver, monkeypatch, tmp_path, capsys):
+    _report_run(monkeypatch, tmp_path, b"<feedback><policy_published><domain>tvrtka.test</domain>"
+                                       b"</policy_published></feedback>")
+    copied = []
+    monkeypatch.setattr(cli.reports, "copy_reports",
+                        lambda files, target: copied.append((files, target)) or [(target / "r.xml", "ab" * 32)])
+    target = tmp_path.resolve() / "kopija"
+    assert cli.main(REPORT_ARGS + ["--apply", "--copy-to", str(target)]) == 0
+    assert copied and "Kopirano" in capsys.readouterr().out
+
+
+def test_report_apply_copies_nothing_when_a_check_fails(report_receiver, monkeypatch, tmp_path, capsys):
+    _report_run(monkeypatch, tmp_path, b"<feedback><policy_published><domain>example.com</domain>"
+                                       b"</policy_published></feedback>")
+    target = tmp_path.resolve() / "kopija"
+    assert cli.main(REPORT_ARGS + ["--apply", "--copy-to", str(target)]) == 1
+    assert "example.com" in capsys.readouterr().out and not target.exists()

@@ -17,18 +17,25 @@ the HistoryFile archive it imported.
 
 from __future__ import annotations
 
+import gzip
 import hashlib
+import io
+import ipaddress
 import os
 import re
 import secrets
 import stat
 import tempfile
+import zipfile
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import IO
+from xml.etree import ElementTree
 
 from . import system
+from .config import LAB_DOMAINS, LAB_NETWORK, DmarcLabError
 from .dmarc import HISTORY_DIR, HISTORY_FILE
-from .config import DmarcLabError
 
 PASSWORD_FILE = Path("/root/.opendmarc-db")
 PASSWORD_PATTERN = re.compile(r"[0-9a-f]{48}")
@@ -456,3 +463,197 @@ def apply_import(plan: ImportPlan, archive_dir: Path = ARCHIVE_DIR, ledger_file:
     if hashlib.sha256(plan.archive.path.read_bytes()).hexdigest() != plan.archive.sha256:
         raise ReportsError(f"UPOZORENJE: {plan.archive.path} se promijenila tijekom uvoza.")
     return ImportResult(plan.copy_path, before, after, output)
+
+
+# --- Aggregate reports in test mode --------------------------------------------------------------
+
+REPORTS_DIR = HISTORY_DIR / "reports"
+# --test: per the package script's usage text "don't send reports (implies --keepfiles --noupdate)".
+REPORT_COMMAND = ("opendmarc-reports", "--test", "--verbose", "--utc")
+REPORT_TIMEOUT = 300
+MIN_INTERVAL = 60
+MAX_INTERVAL = 366 * 86400
+MAX_REPORT_BYTES = 20 * 1024 * 1024
+DOMAIN_TAGS = frozenset({"domain", "header_from", "envelope_from", "envelope_to", "org_name"})
+
+
+@dataclass(frozen=True)
+class DbSummary:
+    messages: int
+    first: str
+    last: str
+    requests: tuple[tuple[str, ...], ...]       # (domain, reporting URI, lastsent)
+
+
+def db_summary() -> DbSummary:
+    """What opendmarc-reports will work from: message count and dates, report requests. Read-only."""
+    rows = root_query(
+        f"SELECT COUNT(*), IFNULL(MIN(date), '-'), IFNULL(MAX(date), '-') FROM `{DB_NAME}`.messages;\n"
+        f"SELECT d.name, r.repuri, r.lastsent FROM `{DB_NAME}`.requests r "
+        f"JOIN `{DB_NAME}`.domains d ON d.id = r.domain ORDER BY d.name;\n"
+    )
+    if not rows or len(rows[0]) != 3:
+        raise ReportsError(f"Neočekivan odgovor MariaDB-a pri pregledu baze: {rows[:1]!r}")
+    count, first, last = rows[0]
+    return DbSummary(int(count), first, last, tuple(rows[1:]))
+
+
+def check_interval(seconds: int) -> int:
+    if not MIN_INTERVAL <= seconds <= MAX_INTERVAL:
+        raise ReportsError(f"--interval mora biti između {MIN_INTERVAL} i {MAX_INTERVAL} sekundi.")
+    return seconds
+
+
+def report_command(interval: int) -> list[str]:
+    return [*REPORT_COMMAND, f"--interval={check_interval(interval)}"]
+
+
+@dataclass(frozen=True)
+class ReportRun:
+    folder: Path
+    files: tuple[Path, ...]
+    output: str
+
+
+def run_test_reports(series: str, interval: int, reports_dir: Path = REPORTS_DIR,
+                     now: datetime | None = None) -> ReportRun:
+    """Run opendmarc-reports --test in a new folder and check that the database did not change.
+
+    Each run gets its own folder (<series>/<UTC time>), so earlier XML files
+    are never overwritten. The report requests (including lastsent) and the
+    message count are compared before and after: --test is documented to
+    imply --noupdate, but that is checked here rather than assumed.
+    """
+    check_series(series)
+    args = report_command(interval)
+    password = read_db_password()
+    ensure_private_dir(reports_dir)
+    ensure_private_dir(reports_dir / series)
+    stamp = (now or datetime.now(timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
+    folder = reports_dir / series / stamp
+    try:
+        folder.mkdir(mode=0o700)
+    except OSError as exc:
+        raise ReportsError(f"Mapu {folder} nije moguće stvoriti ({exc.strerror}).") from None
+    before = db_summary()
+    result = system.run(args, timeout=REPORT_TIMEOUT, env=tool_environment(password), cwd=folder)
+    output = redact((result.stdout + result.stderr).strip(), password)
+    after = db_summary()
+    files = tuple(sorted(path for path in folder.iterdir()))
+    if result.returncode != 0:
+        raise ReportsError(f"opendmarc-reports je završio s kodom {result.returncode}; datoteke ostaju u "
+                           f"{folder}:\n{output}")
+    if (before.messages, before.requests) != (after.messages, after.requests):
+        raise ReportsError(f"opendmarc-reports --test je promijenio bazu (poruke ili lastsent); to NIJE "
+                           f"očekivano. Datoteke ostaju u {folder}:\n{output}")
+    return ReportRun(folder, files, output)
+
+
+def lab_domain(name: str) -> bool:
+    name = name.strip().lower().rstrip(".")
+    return any(name == domain or name.endswith("." + domain) for domain in LAB_DOMAINS)
+
+
+def xml_problems(label: str, data: bytes) -> list[str]:
+    """Is this aggregate report XML limited to lab domains and lab addresses? Empty list if so.
+
+    This is not a DMARC report parser: it only makes sure that nothing but
+    synthetic lab data can be uploaded to dmarcian by hand.
+    """
+    if b"<!DOCTYPE" in data or b"<!ENTITY" in data:
+        return [f"{label}: sadrži DOCTYPE/ENTITY, što izvještaj ne treba; odbijeno"]
+    try:
+        root = ElementTree.fromstring(data)
+    except ElementTree.ParseError as exc:
+        return [f"{label}: XML nije ispravan ({exc})"]
+    if _local(root.tag) != "feedback":
+        return [f"{label}: korijenski element je '{_local(root.tag)}', a ne 'feedback'"]
+    problems = []
+    for element in root.iter():
+        tag, text = _local(element.tag), (element.text or "").strip()
+        if not text:
+            continue
+        if tag in DOMAIN_TAGS and not lab_domain(text):
+            problems.append(f"{label}: <{tag}> {text} nije laboratorijska domena")
+        elif tag == "email" and not lab_domain(text.removeprefix("mailto:").rpartition("@")[2]):
+            problems.append(f"{label}: <email> {text} nije adresa u laboratorijskoj domeni")
+        elif tag == "source_ip" and not _lab_ip(text):
+            problems.append(f"{label}: <source_ip> {text} nije u mreži {LAB_NETWORK}")
+    return problems
+
+
+def _local(tag: str) -> str:
+    return tag.rpartition("}")[2]
+
+
+def _lab_ip(text: str) -> bool:
+    try:
+        return ipaddress.ip_address(text) in LAB_NETWORK
+    except ValueError:
+        return False
+
+
+def report_file_problems(path: Path) -> list[str]:
+    """Check one file made by opendmarc-reports: plain, gzip or zip XML; anything else is refused."""
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            return [f"{path.name}: nije obična datoteka"]
+        if info.st_size > MAX_REPORT_BYTES:
+            return [f"{path.name}: veća od {MAX_REPORT_BYTES} bajtova"]
+        data = path.read_bytes()
+    except OSError as exc:
+        return [f"{path.name}: nije moguće pročitati ({exc.strerror})"]
+    name = path.name.lower()
+    try:
+        if name.endswith(".xml"):
+            documents = [(path.name, data)]
+        elif name.endswith(".gz"):
+            with gzip.GzipFile(fileobj=io.BytesIO(data)) as handle:
+                documents = [(path.name, _limited_read(handle))]
+        elif name.endswith(".zip"):
+            documents = []
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                for member in archive.infolist():
+                    if not member.filename.lower().endswith(".xml") or member.file_size > MAX_REPORT_BYTES:
+                        return [f"{path.name}: neočekivan sadržaj ZIP-a ({member.filename})"]
+                    with archive.open(member) as handle:
+                        documents.append((f"{path.name}:{member.filename}", _limited_read(handle)))
+            if not documents:
+                return [f"{path.name}: ZIP je prazan"]
+        else:
+            return [f"{path.name}: nepoznata vrsta datoteke (očekuje se .xml, .gz ili .zip)"]
+    except (OSError, EOFError, zipfile.BadZipFile, ReportsError) as exc:
+        return [f"{path.name}: nije moguće raspakirati ({exc})"]
+    return [problem for label, document in documents for problem in xml_problems(label, document)]
+
+
+def _limited_read(handle: IO[bytes]) -> bytes:
+    data = handle.read(MAX_REPORT_BYTES + 1)
+    if len(data) > MAX_REPORT_BYTES:
+        raise ReportsError(f"raspakirano veće od {MAX_REPORT_BYTES} bajtova")
+    return data
+
+
+def copy_reports(files: tuple[Path, ...], target: Path) -> list[tuple[Path, str]]:
+    """Copy checked report files to `target` byte for byte; never overwrite, never touch the originals."""
+    if not target.is_absolute():
+        raise ReportsError(f"--copy-to mora biti apsolutna putanja: {target}")
+    existing = [str(target / source.name) for source in files if os.path.lexists(target / source.name)]
+    if existing:
+        raise ReportsError(f"Već postoji: {', '.join(existing)}; ništa nije kopirano ni prepisano.")
+    target.mkdir(parents=True, exist_ok=True)
+    copied = []
+    for source in files:
+        data = source.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        destination = target / source.name
+        try:
+            with destination.open("xb") as handle:
+                handle.write(data)
+        except FileExistsError:
+            raise ReportsError(f"{destination} već postoji; ništa se ne prepisuje.") from None
+        if hashlib.sha256(destination.read_bytes()).hexdigest() != digest:
+            raise ReportsError(f"Kopija {destination} ne odgovara izvorniku {source}.")
+        copied.append((destination, digest))
+    return copied

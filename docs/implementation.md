@@ -1,7 +1,9 @@
 # DMARC laboratorij – implementacija (Član 2)
 
 Ovaj dokument opisuje Python CLI aplikaciju `dmarclab` i postupak provjere
-svake faze u laboratoriju DMARC-LAB.
+svake faze u laboratoriju DMARC-LAB. Praktične upute za pokretanje i
+trenutačno stanje projekta za ostale članove tima su u
+[pokretanje.md](pokretanje.md).
 
 ## Faza 1 – konfiguracija, identitet, stanje, DNS i osnovna pošta
 
@@ -579,21 +581,21 @@ za agregatne izvještaje. Aplikacija ni ovdje ne računa DMARC sama: zapis
 objavljuje, OpenDMARC konfigurira i pokreće, a ocjenu svake poruke daje
 OpenDMARC na Receiveru.
 
-**Stanje: implementirano i jedinično testirano na Windowsu, u laboratoriju
-NIJE provjereno** (osim probnog prikaza `dmarc publish --policy none` na
-Receiveru, gdje je `named-checkzone` prihvatio planiranu zonu). Sve tvrdnje
-o ponašanju poslužitelja u nastavku su očekivanja dok ih ne potvrdi
-laboratorijski test.
+**Stanje (10. 12. 2026.):** implementirano i jedinično testirano. Koraci
+R1–R5 izvedeni su na Receiveru uz `p=none`. Testovi politika `quarantine`
+i `reject`, S8 te usporedba prije i poslije optimizacije još nisu
+izvedeni. Tvrdnje o ponašanju poslužitelja koje nisu u stupcu „Stanje u
+laboratoriju“ ostaju očekivanja dok ih ne potvrdi laboratorijski test.
 
-| Korak | Što | Naredba / datoteka |
-|---|---|---|
-| R1 | DMARC zapis `_dmarc.tvrtka.test` | `dmarc publish` |
-| R2 | OpenDMARC (`/etc/opendmarc.conf`, servis, port 8893) | `dmarc configure` |
-| R3 | Postfix na Receiveru: OpenDKIM pa OpenDMARC | `postfix milter` |
-| R3b | OpenDKIM uklanja lažna `Authentication-Results` (S7) | `dkim configure --remove-ar` |
-| R4 | Scenariji napada S1–S8 | `attack_scenarios.py`, [scenarios.md](scenarios.md) |
-| R5 | MariaDB, uvoz HistoryFilea, XML izvještaji bez slanja, dmarcian | `dmarc db-setup`, `dmarc import`, `dmarc report`, [reporting.md](reporting.md) |
-| R6 | `opendmarc` u `services_active` u `lab.toml` | tek nakon laboratorijske provjere R2/R3 |
+| Korak | Što | Naredba / datoteka | Stanje u laboratoriju |
+|---|---|---|---|
+| R1 | DMARC zapis `_dmarc.tvrtka.test` | `dmarc publish` | objavljen `p=none; adkim=r; aspf=r` |
+| R2 | OpenDMARC (`/etc/opendmarc.conf`, servis, port 8893) | `dmarc configure` | aktivan, omogućen, sluša na 8893 |
+| R3 | Postfix na Receiveru: OpenDKIM pa OpenDMARC | `postfix milter` | `inet:127.0.0.1:8891, inet:127.0.0.1:8893` |
+| R3b | OpenDKIM uklanja lažna `Authentication-Results` (S7) | `dkim configure --remove-ar` | S7 poslan dvaput, oba puta DMARC fail; stanje zaštite pri slanju nije zabilježeno (vidi [scenarios.md](scenarios.md)) |
+| R4 | Scenariji napada S1–S8 | `attack_scenarios.py`, [scenarios.md](scenarios.md) | S1–S7 izvedeni uz `p=none`; S8 i testovi politika nisu |
+| R5 | MariaDB, uvoz HistoryFilea, XML izvještaji bez slanja, dmarcian | `dmarc db-setup`, `dmarc import`, `dmarc report`, [reporting.md](reporting.md) | izvedeno za seriju `none-r-0`: 7 zapisa, XML provjeren i učitan u dmarcian |
+| R6 | `opendmarc` u `services_active` u `lab.toml` | `lab.toml` | **nije napravljeno**; `status` zato OpenDMARC prikazuje kao INFO |
 
 ### DMARC zapis
 
@@ -825,7 +827,17 @@ python3 -B -m dmarclab status
 Zatim scenariji i politike prema [scenarios.md](scenarios.md), a izvještaji
 prema [reporting.md](reporting.md).
 
-### Provjera faze 4 u laboratoriju (još nije izvedena)
+### Provjera faze 4 u laboratoriju
+
+Stanje 10. 12. 2026. (dokazi u `results/`, vidi
+[scenarios.md](scenarios.md) i [reporting.md](reporting.md)):
+- **Korak 1:** potvrđen (`r1-publish.txt`).
+- **Korak 2:** potvrđeni su aktivan i omogućen servis i port 8893
+  (`r2-configure.txt`). OpenDMARC je pisao HistoryFile, a arhiva ima
+  7 zapisa. Ponovni `dmarc configure` i `journalctl` nisu zabilježeni.
+- **Korak 3:** potvrđen (`r3-postfix.txt`).
+- **Korak 4:** potvrđen (S1: `dkim=pass`, `spf=pass`, `dmarc=pass`).
+- **Koraci 5 i 6:** još nisu izvedeni.
 
 1. `dmarc publish --apply`: `dig` vraća zapis s `p=none`.
 2. `dmarc configure --apply`: `opendmarc` aktivan i omogućen, 8893 sluša,

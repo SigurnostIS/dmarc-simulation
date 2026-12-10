@@ -4,10 +4,15 @@ Ovaj dokument je predaja za **Člana 3 (testiranje)**. Opisuje skriptu
 `attack_scenarios.py`, kako se iz Receivera prikupljaju dokazi i kako se
 testiraju politike `none`, `quarantine` i `reject`.
 
-**Stanje:** skripta i postupci su implementirani i jedinično testirani na
-Windowsu. **Nijedan scenarij još nije izveden u laboratoriju.** Stupac
-„Očekivano“ u tablicama je hipoteza, a ne rezultat. Rezultat je ono što
-zapiše Receiver.
+**Stanje (10. 12. 2026.):**
+- **S1–S7 su izvedeni u laboratoriju** uz politiku `p=none` (9. 12. 2026.).
+  Izmjereni rezultati su u odjeljku „Izmjereni rezultati (p=none)“.
+- **Nisu još izvedeni:**
+  - S8;
+  - testovi politika `p=quarantine` i `p=reject`;
+  - ponavljanje napada nakon promjene politike.
+- Stupac „Očekivano“ u tablicama je hipoteza, a ne rezultat. Rezultat je
+  ono što zapiše Receiver.
 
 ## Sigurnost
 
@@ -57,6 +62,59 @@ vremenom u imenu:
 | S6 | Tester → Receiver | `napadac@primatelj.test` | `"direktor@tvrtka.test" <napadac@primatelj.test>` | DMARC se odnosi na `primatelj.test` (nema zapisa): prolazi |
 | S7 | Tester → Receiver | `direktor@tvrtka.test` | isto, uz podmetnuto `Authentication-Results` | vidi „S7“ niže |
 | S8 | Sender → Sender Postfix → Receiver | `zaposlenik@tvrtka.test` | `zaposlenik@prodaja.tvrtka.test` | `r`: usklađeno, DMARC pass; `s`: nije usklađeno, DMARC fail |
+
+## Izmjereni rezultati (p=none, 9. 12. 2026.)
+
+Politika je bila `p=none; adkim=r; aspf=r`. Stupci SPF, DKIM i DMARC su
+rezultati koje je zapisao Receiver, a ne lokalni izračun. Dokazi su u
+`results/` (izvan Gita, u zajedničkoj mapi):
+- `scenarios/<vrijeme>-S*.txt` i `.eml`;
+- JSON iz `mail fetch --save`;
+- kopija HistoryFilea `opendmarc-before-db.txt`.
+
+| | Queue ID | SMTP | SPF | DKIM | DMARC | Isporuka | Izvor dokaza |
+|---|---|---|---|---|---|---|---|
+| S1 | A2780404AF | 250 | pass | pass | **pass** | isporučena | JSON `…_uid5.json` |
+| S2 | C3CAA404BA | 250 | fail | (nema potpisa) | **fail** | isporučena | JSON `…_uid6.json` |
+| S3 | 7A8B3404BA | 250 | none (`primatelj.test`) | (nema potpisa) | **fail** | isporučena | JSON `…_uid7.json` |
+| S4 | 87946404D2 | 250 | fail | fail („signature verification failed“) | **fail** | isporučena | JSON `…_uid8.json`, izvještaj korisnika |
+| S5 | C759D404BC | 250 | fail | pass | **pass** | isporučena | izvještaj korisnika, HistoryFile |
+| S6 | 6FB2E404BC | 250 | none | none | none (`primatelj.test` nema DMARC zapis) | isporučena | izvještaj korisnika, `.txt` (DNS upit) |
+| S7, 1. slanje | B3A05404A0 | 250 | — | — | **fail** prema HistoryFileu | — | HistoryFile |
+| S7, 2. slanje | A886F404BA | 250 | — | — | **fail** prema HistoryFileu | — | HistoryFile |
+
+Napomene uz tablicu:
+- **Queue ID S1 i HistoryFile.** Queue ID u `.txt` zapisu S1 je ID na
+  Senderu. Receiver ga bilježi pod svojim ID-jem (`90179404BC` u
+  HistoryFileu).
+- **Kako su poslani S4–S6.** Poslani su pomoćnim skriptama
+  `results/send-s4.py`, `send-s5.py` i `send-s6.py`. One su u zajedničkoj
+  mapi, izvan Gita, a koriste iste provjere i funkcije kao
+  `attack_scenarios.py`.
+  - **S4 i S5:** izvor je bila isporučena S1 poruka
+    (`results/s1-original.eml`, SHA-256 `b7c51c42…37376`). Za S5 su prije
+    slanja uklonjena samo zaglavlja koja je dodao Receiver.
+  - **S6:** From je bio točno `"Direktor tvrtke" <napadac@primatelj.test>`.
+    `attack_scenarios.py S6` koristi drugo prikazno ime.
+- **S7: što je izmjereno, a što nije.**
+  - Za obje S7 poruke OpenDMARC je u HistoryFile zapisao `policy 18` i
+    `align_dkim 5` / `align_spf 5`, isto kao za S2 (DMARC fail). S1 i S5
+    imaju `policy 15` i `align_dkim 4` (DMARC pass). Podmetnuto
+    zaglavlje dakle ni u jednom slanju nije dovelo do DMARC pass.
+  - U `results/` **nije zabilježeno**:
+    - je li pri pojedinom slanju bila uključena zaštita
+      (`dkim configure --remove-ar`);
+    - je li podmetnuto zaglavlje ostalo u isporučenoj poruci.
+
+  Dok se ti dokazi ne dodaju, S7 se ne smije opisivati kao test zaštite
+  „prije i poslije“.
+- **Što pokazuju rezultati.**
+  - S2, S3 i S4 jasno padaju na DMARC.
+  - S5 prolazi DMARC iako dolazi s Testera, jer je DKIM potpis valjan
+    (replay).
+  - S6 prolazi jer DMARC ne gleda prikazno ime.
+  - Uz `p=none` sve poruke su isporučene. To je očekivano ponašanje te
+    politike, a ne greška.
 
 O pojedinim scenarijima:
 
@@ -211,8 +269,9 @@ arhivirati HistoryFile (zasebne serije).
 
 Član 3 preuzima:
 
-1. Izvođenje S1–S8 prema ovom dokumentu, sa sva tri testa politika i S7
-   prije i poslije zaštite.
+1. Izvođenje preostalog: S8, testove politika `quarantine` i `reject` (uz
+   ponavljanje S1–S5 i S7) te S7 s dokumentiranim stanjem zaštite prije i
+   poslije `dkim configure --remove-ar`.
 2. Prikupljanje dokaza za svaku poruku: `.txt` i `.eml` iz skripte,
    `mail fetch --save`, isječak `mail.log`, stanje hold reda.
 3. Ispunjavanje tablice politika samo izmjerenim vrijednostima i bilježenje
@@ -220,5 +279,6 @@ arhivirati HistoryFile (zasebne serije).
 4. Arhiviranje HistoryFilea između serija, u dogovoru s Članom 4 (vidi
    [reporting.md](reporting.md)).
 
-Član 2 je pripremio skriptu, naredbe i postupke. Ništa od navedenog još
-nije izvedeno u laboratoriju.
+Član 2 je pripremio skriptu, naredbe i postupke. S1–S7 uz `p=none` su
+izvedeni (vidi „Izmjereni rezultati“). Testovi politika i S8 još nisu
+izvedeni.

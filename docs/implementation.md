@@ -21,6 +21,7 @@ virtualnog stroja i ne zahtijeva `sudo`.
 | `dmarclab/dkim.py` | DKIM ključ i `opendkim.conf` (faza 3) |
 | `dmarclab/dmarc.py` | `opendmarc.conf`, provjere i primjena (faza 4) |
 | `dmarclab/postfix.py` | Postfix milteri (faze 3 i 4) |
+| `dmarclab/reports.py` | MariaDB baza, uvoz HistoryFilea i XML izvještaji preko alata paketa OpenDMARC (faza 4, R5) |
 | `dmarclab/__main__.py` | naredbeni redak |
 | `attack_scenarios.py` | kontrolirani scenariji napada S1–S8 (faza 4) |
 
@@ -591,7 +592,7 @@ laboratorijski test.
 | R3 | Postfix na Receiveru: OpenDKIM pa OpenDMARC | `postfix milter` |
 | R3b | OpenDKIM uklanja lažna `Authentication-Results` (S7) | `dkim configure --remove-ar` |
 | R4 | Scenariji napada S1–S8 | `attack_scenarios.py`, [scenarios.md](scenarios.md) |
-| R5 | MariaDB, HistoryFile, XML izvještaji, dmarcian | [reporting.md](reporting.md) |
+| R5 | MariaDB, uvoz HistoryFilea, XML izvještaji bez slanja, dmarcian | `dmarc db-setup`, `dmarc import`, `dmarc report`, [reporting.md](reporting.md) |
 | R6 | `opendmarc` u `services_active` u `lab.toml` | tek nakon laboratorijske provjere R2/R3 |
 
 ### DMARC zapis
@@ -777,6 +778,31 @@ zaštita ostaje i pri kasnijem `dkim configure` bez opcije; isključuje se
 samo ručno (vraćanjem sigurnosne kopije). Opcija je dopuštena samo na
 Receiveru.
 
+### Izvještaji (R5)
+
+Tri naredbe, samo na Receiveru i uz sudo. Bez `--apply` samo provjeravaju;
+s `--apply` traže potvrdu. Postupak, sigurnosne provjere i popis onoga što
+NIJE PROVJERENO opisani su u [reporting.md](reporting.md).
+
+| Naredba | Što radi |
+|---|---|
+| `dmarc db-setup` | stvara `/root/.opendmarc-db` (root:root 600), učitava shemu paketa, stvara korisnika `opendmarc` s pravima samo na bazu `opendmarc` i provjerava prijavu; odbija postojeću bazu ili korisnika; ograničeno vraćanje |
+| `dmarc import <arhiva> --series <naziv>` | kopira arhivirani HistoryFile (izvornik se samo čita), uvozi kopiju s `opendmarc-import` i provjerava broj poruka; tri zaštite od dvostrukog uvoza |
+| `dmarc report --series <naziv> --interval <s>` | `opendmarc-reports --test` u novoj mapi, provjera da se baza nije promijenila, provjera da XML sadrži samo laboratorijske domene i IP adrese, kopija samo uz `--copy-to` |
+
+Odluke:
+- `opendmarc-importstats` se nikad ne poziva, jer nakon uspješnog uvoza
+  briše arhivu.
+- Lozinka ide samo kroz stdin, privremenu datoteku s opcijama klijenta (600)
+  ili varijablu `OPENDMARC_PASSWORD` procesa; nikad kroz argumente ni u
+  ispis.
+- Rotacija živog HistoryFilea nije dio CLI-ja dok se ponašanje OpenDMARC-a
+  nakon rotacije ne izmjeri.
+- Slanje izvještaja e-poštom nije dio CLI-ja.
+
+Postojeća arhiva `opendmarc.dat.OLD.6073` uvozi se kao zasebna serija
+`none-r-0`.
+
 ### Redoslijed u laboratoriju (Receiver, iz `/mnt/dmarc`)
 
 ```
@@ -814,7 +840,9 @@ prema [reporting.md](reporting.md).
 
 ### Testovi (Windows)
 
-`python -m pytest`: 352 prolaza, 1 preskočen (POSIX test dozvola).
+`python -m pytest`: 443 prolaza, 2 preskočena (POSIX test dozvola i test
+simboličke poveznice, koje Windows bez prava ne dopušta).
 Nove datoteke testova: `tests/test_dmarc.py`, `tests/test_mail.py`,
-`tests/test_attack_scenarios.py`; proširene: `test_cli.py`,
-`test_dkim.py`, `test_dns_records.py`, `test_postfix.py`, `test_system.py`.
+`tests/test_attack_scenarios.py`, `tests/test_reports.py`; proširene:
+`test_cli.py`, `test_dkim.py`, `test_dns_records.py`, `test_postfix.py`,
+`test_system.py`.

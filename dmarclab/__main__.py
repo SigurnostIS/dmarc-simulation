@@ -10,7 +10,7 @@ import sys
 from email.message import Message
 from pathlib import Path
 
-from . import auth_results, dkim, dns_records, mail, postfix, system
+from . import auth_results, dkim, dmarc, dns_records, mail, postfix, reports, system
 from .config import DEFAULT_CONFIG_PATH, DmarcLabError, LabConfig, load_config
 
 PASSWORD_ENV = "DMARCLAB_PASSWORD"
@@ -171,7 +171,12 @@ def cmd_dkim_configure(cfg: LabConfig, args: argparse.Namespace) -> int:
         dkim.check_sender_key_ready(cfg)
         print("Ključ je spreman: isti javni ključ objavljen je u DNS-u.")
 
-    change = dkim.plan_opendkim_config(cfg, vm.role)
+    if args.remove_ar and vm.role != "receiver":
+        raise DmarcLabError("--remove-ar je dopušten samo na Receiveru.")
+    change = dkim.plan_opendkim_config(cfg, vm.role, remove_ar=args.remove_ar)
+    if vm.role == "receiver" and dkim.remove_ar_active(change.new_text):
+        print("Zaštita od lažnih Authentication-Results zaglavlja (RemoveARFrom, RemoveARAll) je uključena; "
+              "djelovanje dokazuje tek scenarij S7.")
     unbound = dkim.plan_unbound_config()
     active, enabled = system.service_state(dkim.SERVICE)
     print(f"Konfiguracija: {change.path} i {unbound.path} (uloga: {vm.role}, servis opendkim: {active}, {enabled})")
@@ -221,27 +226,30 @@ def cmd_postfix_milter(cfg: LabConfig, args: argparse.Namespace) -> int:
     print(f"Postfix ({change.path}, uloga: {vm.role}):")
     for name, value in change.settings.items():
         print(f"  {name} = {value}")
-    print("  milter_default_action se ne mijenja (tempfail: bez OpenDKIM-a pošta čeka u redu).")
+    print("  milter_default_action se ne mijenja (tempfail: bez miltera pošta čeka u redu).")
     if not change.changed:
-        print("Nema promjene: Postfix je već povezan s OpenDKIM-om.")
+        print("Nema promjene: Postfix je već povezan s milterima.")
         return EXIT_OK
     print(system.unified_diff(change.old_text, change.new_text, str(change.path)))
 
-    milter_up = system.port_open("127.0.0.1", dkim.MILTER_PORT)
-    if not milter_up:
-        print(f"UPOZORENJE: OpenDKIM ne sluša na 127.0.0.1:{dkim.MILTER_PORT}; najprije 'dkim configure --apply'.")
+    down = [(service, port) for service, port in postfix.required_milters(vm.role)
+            if not system.port_open("127.0.0.1", port)]
+    for service, port in down:
+        command = "dkim configure" if service == dkim.SERVICE else "dmarc configure"
+        print(f"UPOZORENJE: {service} ne sluša na 127.0.0.1:{port}; najprije '{command} --apply'.")
     if not args.apply:
         print("Probni prikaz (dry-run): ništa nije promijenjeno. Za primjenu pokrenite ponovno s --apply.")
         return EXIT_OK
-    if not milter_up:
-        raise DmarcLabError("Primjena odbijena: bez OpenDKIM-a Postfix bi zadržavao svu poštu (tempfail).")
+    if down:
+        names = ", ".join(service for service, _ in down)
+        raise DmarcLabError(f"Primjena odbijena: bez {names} Postfix bi zadržavao svu poštu (tempfail).")
     _require_root("pisanje main.cf i postfix reload")
     if not system.confirm("Primijeniti ovu izmjenu Postfixa?"):
         print("Odustano: ništa nije promijenjeno.")
         return EXIT_ERROR
 
     backup = postfix.apply_milter_change(change, Path(str(cfg.backup_dir)))
-    print("Postfix je povezan s OpenDKIM-om (postfix check i postfix reload uspješni).")
+    print("Postfix je povezan s milterima (postfix check i postfix reload uspješni).")
     print(f"Sigurnosna kopija prethodnog main.cf: {backup}")
     return EXIT_OK
 
@@ -252,6 +260,154 @@ def cmd_dkim_publish(cfg: LabConfig, args: argparse.Namespace) -> int:
     change = dns_records.plan_dkim_publish(cfg, record)
     name = f"{dns_records.dkim_record_owner(cfg)}.{change.domain}"
     return _publish_zone_change(cfg, args, change, "DKIM", name, record)
+
+
+def cmd_dmarc_publish(cfg: LabConfig, args: argparse.Namespace) -> int:
+    system.require_role(cfg, "receiver")
+    record = dns_records.build_dmarc_record(cfg, args.policy, args.alignment)
+    change = dns_records.plan_dmarc_publish(cfg, args.policy, args.alignment)
+    name = f"{dns_records.DMARC_RECORD_OWNER}.{change.domain}"
+    return _publish_zone_change(cfg, args, change, "DMARC", name, record)
+
+
+def cmd_dmarc_configure(cfg: LabConfig, args: argparse.Namespace) -> int:
+    system.require_role(cfg, "receiver")
+    _require_root(f"provjera {dmarc.HISTORY_DIR} i upravljanje servisom {dmarc.SERVICE}")
+    dmarc.check_unit()
+    print(f"systemd jedinica {dmarc.SERVICE}: bez nadjačavanja (ExecStart bez -p/-c/-P, bez drop-in datoteka, "
+          f"PIDFile {dmarc.SYSTEMD_PID_FILE}).")
+    change = dmarc.plan_opendmarc_config(cfg)
+    print(f"Mapa {dmarc.HISTORY_DIR}: vlasnik {dmarc.USER}, dozvole ispravne.")
+    active, enabled = system.service_state(dmarc.SERVICE)
+    listening = system.port_open("127.0.0.1", dmarc.MILTER_PORT)
+    print(f"Konfiguracija: {change.path} (servis {dmarc.SERVICE}: {active}, {enabled}; "
+          f"127.0.0.1:{dmarc.MILTER_PORT} {'sluša' if listening else 'ne sluša'})")
+    if not change.changed and active == "active" and enabled == "enabled" and listening:
+        print(f"Nema promjene: {dmarc.SERVICE} je već konfiguriran, aktivan, omogućen i sluša.")
+        return EXIT_OK
+    if change.changed:
+        print(system.unified_diff(change.old_text, change.new_text, str(change.path)))
+    else:
+        print(f"Datoteka je već ispravna, ali {dmarc.SERVICE} nije aktivan, omogućen i dostupan; bit će pokrenut.")
+    dmarc.validate_candidate(change)
+    print("opendmarc -n: nova konfiguracija je ispravna.")
+    print("Postfix se ovdje ne mijenja: dok se ne pokrene 'postfix milter', pošta ne prolazi kroz OpenDMARC.")
+
+    if not args.apply:
+        print("Probni prikaz (dry-run): ništa nije promijenjeno. Za primjenu pokrenite ponovno s --apply.")
+        return EXIT_OK
+    if not system.confirm(f"Primijeniti konfiguraciju i (ponovno) pokrenuti {dmarc.SERVICE}?"):
+        print("Odustano: ništa nije promijenjeno.")
+        return EXIT_ERROR
+
+    backup = dmarc.apply_opendmarc_config(change, Path(str(cfg.backup_dir)))
+    print(f"{dmarc.SERVICE} je konfiguriran, omogućen i sluša na 127.0.0.1:{dmarc.MILTER_PORT}.")
+    print(f"Sigurnosna kopija prethodne konfiguracije: {backup}")
+    print("Sljedeći korak: sudo python3 -B -m dmarclab postfix milter --apply")
+    return EXIT_OK
+
+
+def cmd_dmarc_db_setup(cfg: LabConfig, args: argparse.Namespace) -> int:
+    system.require_role(cfg, "receiver")
+    _require_root(f"MariaDB kao root i datoteka {reports.PASSWORD_FILE}")
+    plan = reports.plan_db_setup()
+    print(f"Shema paketa: {plan.schema_path} (SHA-256 {plan.schema_sha256})")
+    print(f"MariaDB: baza {reports.DB_NAME} i korisnik {reports.DB_USER} ne postoje.")
+    if plan.password_file_exists:
+        print(f"Lozinka: {plan.password_file} postoji i ispravna je (root:root 600); koristi se ona. "
+              "Sadržaj se ne ispisuje.")
+    else:
+        print(f"Lozinka: {plan.password_file} ne postoji; bit će stvorena (root:root 600, 48 heksadecimalnih "
+              "znakova). Sadržaj se ne ispisuje.")
+    print("Plan: 1) učitati shemu paketa, 2) CREATE USER "
+          f"'{reports.DB_USER}'@'{reports.DB_HOST}' i GRANT ALL ON {reports.DB_NAME}.* (SQL kroz stdin), "
+          f"3) prijava kao {reports.DB_USER} i provjera tablica.")
+    if not args.apply:
+        print("Probni prikaz (dry-run): ništa nije promijenjeno. Za primjenu pokrenite ponovno s --apply.")
+        return EXIT_OK
+    if not system.confirm(f"Stvoriti bazu i korisnika {reports.DB_NAME}?"):
+        print("Odustano: ništa nije promijenjeno.")
+        return EXIT_ERROR
+    tables = reports.apply_db_setup(plan)
+    print(f"Baza {reports.DB_NAME} je pripremljena; prijava kao {reports.DB_USER} uspjela. "
+          f"Tablice: {', '.join(tables)}")
+    return EXIT_OK
+
+
+def cmd_dmarc_import(cfg: LabConfig, args: argparse.Namespace) -> int:
+    system.require_role(cfg, "receiver")
+    _require_root(f"čitanje {dmarc.HISTORY_DIR}, MariaDB kao root i datoteka {reports.PASSWORD_FILE}")
+    archive = reports.read_archive(args.archive)
+    print(f"Arhiva: {archive.path} ({archive.size} B, SHA-256 {archive.sha256})")
+    print(f"Zapisi (job): {len(archive.jobs)}: {', '.join(archive.jobs)}")
+    plan = reports.plan_import(archive, args.series)
+    print(f"Serija: {plan.series}; kopija: {plan.copy_path} "
+          f"({'već postoji i jednaka je izvorniku' if plan.copy_exists else 'bit će stvorena, root:root 600'})")
+    print(f"Baza: {plan.messages_before} poruka; nijedna oznaka iz arhive nije u bazi; arhiva nije na popisu "
+          f"{reports.LEDGER_FILE}.")
+    print(f"Naredba: opendmarc-import --verbose --input={plan.copy_path} "
+          f"(lozinka preko {reports.PASSWORD_ENV}, ne u argumentima)")
+    print("Izvorna arhiva se samo čita: ne mijenja se, ne premješta i ne briše.")
+    if not args.apply:
+        print("Probni prikaz (dry-run): ništa nije promijenjeno. Za uvoz pokrenite ponovno s --apply.")
+        return EXIT_OK
+    if not system.confirm(f"Uvesti {len(archive.jobs)} zapisa kao seriju '{plan.series}'?"):
+        print("Odustano: ništa nije promijenjeno.")
+        return EXIT_ERROR
+    result = reports.apply_import(plan)
+    if result.output:
+        print(result.output)
+    print(f"Uvezeno: poruka u bazi {result.messages_before} -> {result.messages_after} "
+          f"(+{result.messages_after - result.messages_before}, jednako broju zapisa u arhivi).")
+    print(f"Kopija: {result.copy_path}; zapisano u {reports.LEDGER_FILE}. Izvornik {archive.path} je nepromijenjen.")
+    return EXIT_OK
+
+
+def cmd_dmarc_report(cfg: LabConfig, args: argparse.Namespace) -> int:
+    system.require_role(cfg, "receiver")
+    _require_root(f"MariaDB kao root, datoteka {reports.PASSWORD_FILE} i mapa {reports.REPORTS_DIR}")
+    reports.check_series(args.series)
+    command = reports.report_command(args.interval)
+    if args.copy_to is not None and not args.copy_to.is_absolute():
+        raise DmarcLabError(f"--copy-to mora biti apsolutna putanja: {args.copy_to}")
+    summary = reports.db_summary()
+    print(f"Baza: {summary.messages} poruka, od {summary.first} do {summary.last} (vrijeme MariaDB-a).")
+    for domain, uri, lastsent in summary.requests:
+        print(f"  Zahtjev za izvještaj: {domain} -> {uri} (lastsent {lastsent})")
+    if not summary.requests:
+        print("  Nema zahtjeva za izvještaj (tablica requests je prazna).")
+    print(f"Naredba: {' '.join(command)} (lozinka preko {reports.PASSWORD_ENV}, ne u argumentima)")
+    print(f"Radna mapa: {reports.REPORTS_DIR / args.series}/<UTC vrijeme> (nova za svako pokretanje)")
+    print("--test: prema skripti paketa bez slanja e-pošte, uz --keepfiles --noupdate; baza se provjerava "
+          "prije i poslije.")
+    if not args.apply:
+        print("Probni prikaz (dry-run): ništa nije pokrenuto. Za izradu izvještaja pokrenite ponovno s --apply.")
+        return EXIT_OK
+    if not system.confirm("Pokrenuti opendmarc-reports --test (bez slanja)?"):
+        print("Odustano: ništa nije pokrenuto.")
+        return EXIT_ERROR
+    run = reports.run_test_reports(args.series, args.interval)
+    if run.output:
+        print(run.output)
+    print(f"Datoteke u {run.folder}:")
+    for path in run.files:
+        print(f"  {path.name} ({path.stat().st_size} B)")
+    if not run.files:
+        print("  (nema) opendmarc-reports nije izradio nijednu datoteku; provjerite --interval i tablicu requests.")
+        return EXIT_OK
+    problems = [problem for path in run.files for problem in reports.report_file_problems(path)]
+    if problems:
+        print("Provjera NIJE prošla; ništa nije kopirano, datoteke ostaju u radnoj mapi:")
+        for problem in problems:
+            print(f"  - {problem}")
+        return EXIT_ERROR
+    print("Provjera: sve domene su laboratorijske, a sve IP adrese u laboratorijskoj mreži.")
+    if args.copy_to is None:
+        print("Kopija nije tražena (--copy-to).")
+        return EXIT_OK
+    for destination, digest in reports.copy_reports(run.files, args.copy_to):
+        print(f"Kopirano: {destination} (SHA-256 {digest})")
+    return EXIT_OK
 
 
 def _publish_zone_change(
@@ -380,6 +536,9 @@ def build_parser() -> argparse.ArgumentParser:
         "configure", help="konfiguriraj i pokreni opendkim za ulogu ovog stroja (sudo; zadano: samo prikaz)")
     configure.add_argument("--apply", action="store_true",
                            help="stvarno primijeni izmjenu i pokreni opendkim (potrebna potvrda)")
+    configure.add_argument("--remove-ar", action="store_true",
+                           help="samo Receiver: uklanjaj dolazna Authentication-Results zaglavlja s imenom "
+                                "Receivera (RemoveARFrom, RemoveARAll); tek nakon osnovnog mjerenja S7")
     configure.set_defaults(func=cmd_dkim_configure)
 
     dkim_publish = dkim_commands.add_parser(
@@ -390,10 +549,57 @@ def build_parser() -> argparse.ArgumentParser:
                               help="stvarno primijeni izmjenu (potrebni sudo i potvrda)")
     dkim_publish.set_defaults(func=cmd_dkim_publish)
 
+    dmarc_parser = commands.add_parser("dmarc", help="DMARC zapis i OpenDMARC (samo na Receiveru)")
+    dmarc_commands = dmarc_parser.add_subparsers(dest="dmarc_command", required=True, metavar="naredba")
+    dmarc_publish = dmarc_commands.add_parser(
+        "publish", help="objavi ili promijeni DMARC zapis u BIND zoni (zadano: samo prikaz izmjene)")
+    dmarc_publish.add_argument("--policy", required=True, choices=dns_records.DMARC_POLICIES,
+                               help="politika p= (none, quarantine ili reject)")
+    dmarc_publish.add_argument("--alignment", default="r", choices=dns_records.DMARC_ALIGNMENTS,
+                               help="usklađivanje adkim= i aspf=: r (relaxed, zadano) ili s (strict)")
+    dmarc_publish.add_argument("--apply", action="store_true",
+                               help="stvarno primijeni izmjenu (potrebni sudo i potvrda)")
+    dmarc_publish.set_defaults(func=cmd_dmarc_publish)
+
+    dmarc_configure = dmarc_commands.add_parser(
+        "configure", help="konfiguriraj i pokreni OpenDMARC (samo Receiver; zadano: samo prikaz izmjene)")
+    dmarc_configure.add_argument("--apply", action="store_true",
+                                 help="stvarno primijeni izmjenu i pokreni opendmarc (potrebni sudo i potvrda)")
+    dmarc_configure.set_defaults(func=cmd_dmarc_configure)
+
+    db_setup = dmarc_commands.add_parser(
+        "db-setup", help="stvori MariaDB bazu i korisnika opendmarc iz sheme paketa (samo Receiver, sudo; "
+                         "zadano: samo provjera)")
+    db_setup.add_argument("--apply", action="store_true", help="stvarno stvori bazu i korisnika (potrebna potvrda)")
+    db_setup.set_defaults(func=cmd_dmarc_db_setup)
+
+    dmarc_import = dmarc_commands.add_parser(
+        "import", help="uvezi arhivirani OpenDMARC HistoryFile u bazu preko opendmarc-import (samo Receiver, "
+                       "sudo; zadano: samo provjera)")
+    dmarc_import.add_argument("archive", type=Path,
+                              help=f"arhiva izravno u {dmarc.HISTORY_DIR} (npr. opendmarc.dat.OLD.6073); "
+                                   "ostaje nepromijenjena")
+    dmarc_import.add_argument("--series", required=True, help="naziv serije mjerenja, npr. none-r-0")
+    dmarc_import.add_argument("--apply", action="store_true", help="stvarno uvezi (potrebna potvrda)")
+    dmarc_import.set_defaults(func=cmd_dmarc_import)
+
+    dmarc_report = dmarc_commands.add_parser(
+        "report", help="izradi agregirane XML izvještaje s opendmarc-reports --test, bez slanja (samo Receiver, "
+                       "sudo; zadano: samo prikaz)")
+    dmarc_report.add_argument("--series", required=True, help="naziv serije mjerenja, npr. none-r-0")
+    dmarc_report.add_argument("--interval", required=True, type=int,
+                              help="razdoblje izvještaja u sekundama (opendmarc-reports --interval); obavezno")
+    dmarc_report.add_argument("--copy-to", type=Path,
+                              help="apsolutna mapa za kopiju provjerenih datoteka, npr. "
+                                   "/mnt/dmarc/results/reports/none-r-0")
+    dmarc_report.add_argument("--apply", action="store_true",
+                              help="stvarno pokreni opendmarc-reports --test (potrebna potvrda)")
+    dmarc_report.set_defaults(func=cmd_dmarc_report)
+
     postfix_parser = commands.add_parser("postfix", help="povezivanje Postfixa s milterima (Sender i Receiver)")
     postfix_commands = postfix_parser.add_subparsers(dest="postfix_command", required=True, metavar="naredba")
     milter = postfix_commands.add_parser(
-        "milter", help="poveži Postfix s OpenDKIM-om za ulogu ovog stroja (zadano: samo prikaz izmjene)")
+        "milter", help="poveži Postfix s milterima ove uloge: Sender OpenDKIM, Receiver OpenDKIM pa OpenDMARC (zadano: samo prikaz izmjene)")
     milter.add_argument("--apply", action="store_true",
                         help="stvarno primijeni izmjenu (potrebni sudo i potvrda)")
     milter.set_defaults(func=cmd_postfix_milter)

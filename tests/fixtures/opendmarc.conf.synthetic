@@ -1,0 +1,62 @@
+# Synthetic opendmarc.conf in the layout of the Ubuntu 24.04 package default
+# (active options and a few commented ones); not copied from a lab VM.
+
+## AuthservID (string)
+##	defaults to MTA name
+#
+# AuthservID name
+
+## FailureReports { true | false }
+##	default "false"
+#
+# FailureReports false
+
+## HistoryFile path
+##	default (none)
+#
+# HistoryFile /run/opendmarc/opendmarc.dat
+
+## PidFile path
+##	default (none)
+#
+PidFile /run/opendmarc/opendmarc.pid
+
+## PublicSuffixList path
+##	default (none)
+#
+PublicSuffixList /usr/share/publicsuffix
+
+## RejectFailures { true | false }
+##	default "false"
+#
+# RejectFailures false
+
+## Socket socketspec
+##	default (none)
+#
+Socket local:/run/opendmarc/opendmarc.sock
+
+## SPFSelfValidate { true | false }
+##	default false
+#
+# SPFSelfValidate false
+
+## Syslog { true | false }
+##	default "false"
+#
+Syslog true
+
+## TrustedAuthservIDs string
+##	default HOSTNAME
+#
+# TrustedAuthservIDs HOSTNAME
+
+## UMask mask
+##	default (none)
+#
+UMask 0002
+
+## UserID user[:group]
+##	default (none)
+#
+UserID opendmarc

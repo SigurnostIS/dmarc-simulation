@@ -12,11 +12,15 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import dkim, system
+from . import dkim, dmarc, system
 from .config import DmarcLabError, LabConfig
 
 CONFIG_DIR = Path("/etc/postfix")
 DKIM_MILTER = f"inet:127.0.0.1:{dkim.MILTER_PORT}"
+DMARC_MILTER = f"inet:127.0.0.1:{dmarc.MILTER_PORT}"
+# OpenDKIM first: it writes the dkim= result into Authentication-Results,
+# which OpenDMARC (second) reads to evaluate DMARC.
+RECEIVER_MILTERS = f"{DKIM_MILTER}, {DMARC_MILTER}"
 PARAMS = ("smtpd_milters", "non_smtpd_milters", "mynetworks", "milter_default_action")
 
 
@@ -45,20 +49,34 @@ def read_params(names: tuple[str, ...], config_dir: Path = CONFIG_DIR) -> dict[s
     return dict(zip(names, (value.strip() for value in values)))
 
 
-def milter_settings(cfg: LabConfig, role: str, current: dict[str, str]) -> dict[str, str]:
-    """Settings that connect Postfix to OpenDKIM on this role.
+def required_milters(role: str) -> list[tuple[str, int]]:
+    """(service, port) of every milter that must listen before Postfix may use them on this role."""
+    if role == "receiver":
+        return [(dkim.SERVICE, dkim.MILTER_PORT), (dmarc.SERVICE, dmarc.MILTER_PORT)]
+    return [(dkim.SERVICE, dkim.MILTER_PORT)]
 
-    Existing milters are never replaced: if another milter is already set, the
-    change is refused. milter_default_action is left at Postfix's 'tempfail',
-    so mail waits in the queue instead of passing unchecked when OpenDKIM is down.
+
+def _milter_list(value: str) -> list[str]:
+    return value.replace(",", " ").split()
+
+
+def milter_settings(cfg: LabConfig, role: str, current: dict[str, str]) -> dict[str, str]:
+    """Settings that connect Postfix to the milters of this role.
+
+    Sender: OpenDKIM (signing). Receiver: OpenDKIM, then OpenDMARC; its
+    non_smtpd_milters is left as it is. Existing milters are never replaced:
+    anything other than the milters dmarclab itself sets is refused.
+    milter_default_action is left at Postfix's 'tempfail', so mail waits in
+    the queue instead of passing unchecked when a milter is down.
     """
+    known = ([], [DKIM_MILTER], [DKIM_MILTER, DMARC_MILTER], ["$smtpd_milters"])
     for name in ("smtpd_milters", "non_smtpd_milters"):
-        if current[name] not in ("", DKIM_MILTER, "$smtpd_milters"):
+        if _milter_list(current[name]) not in known:
             raise PostfixConfigError(
                 f"{name} je već postavljen na '{current[name]}'; dmarclab ne mijenja postojeće milter postavke."
             )
     if role == "receiver":
-        return {"smtpd_milters": DKIM_MILTER}
+        return {"smtpd_milters": RECEIVER_MILTERS}
     if role == "sender":
         networks = current["mynetworks"].replace(",", " ").split()
         own = f"{cfg.vms['sender'].ip}/32"

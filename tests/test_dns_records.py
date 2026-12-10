@@ -12,11 +12,13 @@ from dmarclab.dns_records import (
     LookupStatus,
     ZoneEditError,
     apply_zone_change,
+    build_dmarc_record,
     build_spf_record,
     find_soa_serial,
     next_serial,
     parse_dig_output,
     plan_dkim_publish,
+    plan_dmarc_publish,
     plan_zone_block,
     set_managed_block,
     set_soa_serial,
@@ -262,3 +264,95 @@ def test_dkim_record_gets_its_own_block_next_to_spf(zone_file):
     zone_file.write_text(ZONE + 'other IN TXT "v=DKIM1; p=XYZ"\n', encoding="utf-8", newline="\n")
     with pytest.raises(ZoneEditError, match="v=DKIM1' već postoji izvan bloka"):
         plan_dkim_publish(cfg, value, TODAY)
+
+
+# --- DMARC record (R1): built only from the allowed values, own 'dmarc' block ---
+
+@pytest.fixture
+def lab_cfg(zone_file):
+    """The repository lab.toml, pointed at the temporary zone."""
+    return replace(load_config(DEFAULT_CONFIG_PATH), zones={"tvrtka.test": PurePosixPath(str(zone_file))})
+
+
+def dmarc_block(value):
+    return (
+        "\n; BEGIN dmarclab dmarc (managed by dmarclab, do not edit by hand)\n"
+        f'_dmarc IN TXT "{value}"\n'
+        "; END dmarclab dmarc\n"
+    )
+
+
+@pytest.mark.parametrize("policy", ["none", "quarantine", "reject"])
+@pytest.mark.parametrize("alignment", ["r", "s"])
+def test_dmarc_record_for_every_policy_and_alignment(policy, alignment):
+    assert build_dmarc_record(load_config(DEFAULT_CONFIG_PATH), policy, alignment) == (
+        f"v=DMARC1; p={policy}; rua=mailto:reports@tvrtka.test; adkim={alignment}; aspf={alignment}"
+    )
+
+
+@pytest.mark.parametrize(("policy", "alignment", "message"), [
+    ("None", "r", "Nepodržana DMARC politika"),
+    ("block", "r", "Nepodržana DMARC politika"),
+    ("", "r", "Nepodržana DMARC politika"),
+    ("none", "x", "Nepodržan način usklađivanja"),
+    ("none", "relaxed", "Nepodržan način usklađivanja"),
+    ("none", "R", "Nepodržan način usklađivanja"),
+])
+def test_dmarc_record_refuses_values_outside_the_allowed_set(policy, alignment, message):
+    with pytest.raises(ZoneEditError, match=message):
+        build_dmarc_record(load_config(DEFAULT_CONFIG_PATH), policy, alignment)
+
+
+def test_dmarc_reports_need_the_senders_reports_mailbox():
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    sender = replace(cfg.vms["sender"], mail_users=("zaposlenik", "direktor"))
+    with pytest.raises(ZoneEditError, match="korisnika 'reports'"):
+        build_dmarc_record(replace(cfg, vms={**cfg.vms, "sender": sender}), "none", "r")
+
+
+def test_dmarc_record_gets_its_own_block_and_is_idempotent(zone_file, lab_cfg):
+    zone_file.write_text(ZONE + SPF_BLOCK, encoding="utf-8", newline="\n")
+    initial = "v=DMARC1; p=none; rua=mailto:reports@tvrtka.test; adkim=r; aspf=r"
+
+    change = plan_dmarc_publish(lab_cfg, "none", "r", TODAY)
+    assert change.changed and change.new_serial == 2026120701
+    assert change.new_text == set_soa_serial(ZONE + SPF_BLOCK + dmarc_block(initial), 2026120701)  # SPF untouched
+    assert zone_file.read_text(encoding="utf-8") == ZONE + SPF_BLOCK                  # planning never writes
+
+    zone_file.write_text(change.new_text, encoding="utf-8", newline="\n")
+    again = plan_dmarc_publish(lab_cfg, "none", "r", TODAY)
+    assert not again.changed and again.new_serial == 2026120701                      # no second serial bump
+
+
+def test_changing_the_policy_replaces_the_block_and_bumps_the_serial(zone_file, lab_cfg):
+    zone_file.write_text(plan_dmarc_publish(lab_cfg, "none", "r", TODAY).new_text, encoding="utf-8", newline="\n")
+
+    change = plan_dmarc_publish(lab_cfg, "reject", "s", TODAY)
+    strict = "v=DMARC1; p=reject; rua=mailto:reports@tvrtka.test; adkim=s; aspf=s"
+    assert change.changed and change.new_serial == 2026120702
+    assert change.new_text == set_soa_serial(ZONE + dmarc_block(strict), 2026120702)
+    assert change.new_text.count("v=DMARC1") == 1                                    # replaced, not added
+
+
+def test_a_dmarc_record_outside_the_block_is_refused(zone_file, lab_cfg):
+    zone_file.write_text(ZONE + '_dmarc IN TXT "v=DMARC1; p=reject"\n', encoding="utf-8", newline="\n")
+    with pytest.raises(ZoneEditError, match="v=DMARC1' već postoji izvan bloka"):
+        plan_dmarc_publish(lab_cfg, "none", "r", TODAY)
+    assert zone_file.read_text(encoding="utf-8").count("v=DMARC1") == 1
+
+
+def test_dmarc_apply_verifies_the_record_and_rolls_back_when_not_served(zone_file, lab_cfg, fake_tools, tmp_path):
+    value = build_dmarc_record(lab_cfg, "quarantine", "r")
+    change = plan_dmarc_publish(lab_cfg, "quarantine", "r", TODAY)
+
+    fake_tools.update(served_serial=change.new_serial, served_txt=())                # BIND does not serve it
+    with pytest.raises(ZoneEditError, match="izvorna zona vraćena"):
+        apply_zone_change(change, tmp_path / "first", "192.168.50.20", "_dmarc.tvrtka.test", value,
+                          attempts=2, delay=0)
+    assert zone_file.read_text(encoding="utf-8") == ZONE
+
+    fake_tools.update(served_txt=(value,))
+    backup = apply_zone_change(change, tmp_path / "second", "192.168.50.20", "_dmarc.tvrtka.test", value,
+                               attempts=2, delay=0)                              # own folder: same second
+    assert zone_file.read_text(encoding="utf-8") == change.new_text
+    assert backup.read_text(encoding="utf-8") == ZONE

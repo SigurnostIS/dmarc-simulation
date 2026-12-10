@@ -233,6 +233,27 @@ def test_unsafe_config_edits_are_refused(text, settings, message):
         dkim.set_config_keys(text, settings, NOTE)
 
 
+def test_dkim_and_dmarc_blocks_are_edited_independently():
+    with_dkim = dkim.set_config_keys(CONF, {"Mode": "v"}, NOTE)
+    both = dkim.set_config_keys(with_dkim, {"HistoryFile": "/var/lib/opendmarc/opendmarc.dat"}, NOTE, block="dmarc")
+    dkim_block = "# BEGIN dmarclab dkim (managed by dmarclab, do not edit by hand)\nMode v\n# END dmarclab dkim\n"
+    dmarc_block = ("# BEGIN dmarclab dmarc (managed by dmarclab, do not edit by hand)\n"
+                   "HistoryFile /var/lib/opendmarc/opendmarc.dat\n# END dmarclab dmarc\n")
+    assert both.startswith(with_dkim) and both.count(dkim_block) == 1 and both.count(dmarc_block) == 1
+
+    # Changing the dmarc block leaves the dkim block alone, and the other way round.
+    dmarc_changed = dkim.set_config_keys(both, {"HistoryFile": "/tmp/h.dat"}, NOTE, block="dmarc")
+    assert dkim_block in dmarc_changed and "HistoryFile /tmp/h.dat\n# END dmarclab dmarc" in dmarc_changed
+    dkim_changed = dkim.set_config_keys(both, {"Mode": "s"}, NOTE)
+    assert dmarc_block in dkim_changed and "Mode s\n# END dmarclab dkim" in dkim_changed
+    # Both blocks are idempotent.
+    assert dkim.set_config_keys(both, {"HistoryFile": "/var/lib/opendmarc/opendmarc.dat"}, NOTE, block="dmarc") == both
+    assert dkim.set_config_keys(both, {"Mode": "v"}, NOTE) == both
+    # Broken markers are reported for the block that is being edited.
+    with pytest.raises(dkim.OpenDkimConfigError, match="dmarclab dmarc"):
+        dkim.set_config_keys(CONF + "# BEGIN dmarclab dmarc\n", {"Mode": "v"}, NOTE, block="dmarc")
+
+
 # --- /etc/opendkim-unbound.conf: turning off libunbound's built-in "test." zone ---
 
 UNBOUND_BY_HAND = 'server:\n    local-zone: "test." nodefault\n'     # as fixed by hand on both VMs
@@ -394,6 +415,37 @@ def test_resolver_configuration_added_by_hand_in_the_block_is_not_changed(role):
     assert dkim.set_config_keys(by_hand, settings, NOTE) == by_hand
     assert dkim.set_config_keys(before_fix, settings, NOTE) == by_hand      # a fresh VM gets the same line
 
+
+
+def test_receiver_remove_ar_settings_come_before_the_resolver_line():
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    settings = dkim.opendkim_settings(cfg, "receiver", remove_ar=True)
+    assert settings["RemoveARFrom"] == "mail.primatelj.test" and settings["RemoveARAll"] == "yes"
+    assert list(settings)[-3:] == ["RemoveARFrom", "RemoveARAll", "ResolverConfiguration"]
+    assert "RemoveARFrom" not in dkim.opendkim_settings(cfg, "receiver")
+    with pytest.raises(dkim.OpenDkimConfigError, match="samo na Receiveru"):
+        dkim.opendkim_settings(cfg, "sender", remove_ar=True)
+
+
+def test_remove_ar_protection_is_kept_once_it_is_in_the_file(tmp_path):
+    cfg = load_config(DEFAULT_CONFIG_PATH)
+    conf = tmp_path / "opendkim.conf"
+    conf.write_text(CONF, encoding="utf-8", newline="\n")
+    without = dkim.plan_opendkim_config(cfg, "receiver", conf)
+    assert not dkim.remove_ar_active(without.new_text)
+    protected = dkim.plan_opendkim_config(cfg, "receiver", conf, remove_ar=True)
+    assert protected.new_text.count("RemoveARFrom mail.primatelj.test\n") == 1
+    assert "RemoveARAll yes\nResolverConfiguration /etc/opendkim-unbound.conf\n# END dmarclab dkim" in protected.new_text
+
+    conf.write_text(protected.new_text, encoding="utf-8", newline="\n")
+    again = dkim.plan_opendkim_config(cfg, "receiver", conf)            # a later run without the option
+    assert not again.changed and dkim.remove_ar_active(again.new_text)
+    assert not dkim.plan_opendkim_config(cfg, "receiver", conf, remove_ar=True).changed
+
+
+def test_commented_remove_ar_does_not_count_as_active():
+    assert not dkim.remove_ar_active("#RemoveARAll yes\n# RemoveARFrom x\n")
+    assert dkim.remove_ar_active("removearall yes\n")
 
 # --- Applying opendkim.conf: opendkim -n, systemctl and the milter port are replaced ---
 

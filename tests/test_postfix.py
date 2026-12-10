@@ -47,10 +47,37 @@ def postfix_dir(monkeypatch, tmp_path):
     return state
 
 
-def test_receiver_only_gets_the_dkim_milter(cfg):
-    current = {"smtpd_milters": "", "non_smtpd_milters": "", "mynetworks": "127.0.0.0/8",
+@pytest.mark.parametrize("before", ["", "inet:127.0.0.1:8891", "inet:127.0.0.1:8891, inet:127.0.0.1:8893",
+                                    "inet:127.0.0.1:8891,inet:127.0.0.1:8893"])
+def test_receiver_gets_opendkim_then_opendmarc(cfg, before):
+    current = {"smtpd_milters": before, "non_smtpd_milters": "", "mynetworks": "127.0.0.0/8",
                "milter_default_action": "tempfail"}
-    assert postfix.milter_settings(cfg, "receiver", current) == {"smtpd_milters": "inet:127.0.0.1:8891"}
+    assert postfix.milter_settings(cfg, "receiver", current) == {
+        "smtpd_milters": "inet:127.0.0.1:8891, inet:127.0.0.1:8893"}       # non_smtpd_milters is not touched
+
+
+@pytest.mark.parametrize("before", ["inet:127.0.0.1:8893, inet:127.0.0.1:8891", "inet:127.0.0.1:8893",
+                                    "inet:127.0.0.1:8891, inet:127.0.0.1:8893, inet:127.0.0.1:9999"])
+def test_wrong_order_or_extra_milters_are_refused(cfg, before):
+    current = {"smtpd_milters": before, "non_smtpd_milters": "", "mynetworks": "127.0.0.0/8",
+               "milter_default_action": "tempfail"}
+    with pytest.raises(postfix.PostfixConfigError, match="ne mijenja postojeće milter"):
+        postfix.milter_settings(cfg, "receiver", current)
+
+
+def test_required_milters_per_role():
+    assert postfix.required_milters("receiver") == [("opendkim", 8891), ("opendmarc", 8893)]
+    assert postfix.required_milters("sender") == [("opendkim", 8891)]
+
+
+def test_receiver_plan_moves_from_opendkim_only_to_the_chain(cfg, postfix_dir):
+    main_cf = postfix_dir["dir"] / "main.cf"
+    main_cf.write_text(MAIN_CF + "smtpd_milters = inet:127.0.0.1:8891\n", encoding="utf-8", newline="\n")
+    change = postfix.plan_milter_change(cfg, "receiver", postfix_dir["dir"])
+    assert change.changed and "smtpd_milters = inet:127.0.0.1:8891, inet:127.0.0.1:8893\n" in change.new_text
+    assert "non_smtpd_milters" not in change.new_text and "inet:127.0.0.1:8891\n" not in change.new_text
+    main_cf.write_text(change.new_text, encoding="utf-8", newline="\n")
+    assert not postfix.plan_milter_change(cfg, "receiver", postfix_dir["dir"]).changed
 
 
 def test_sender_signs_local_mail_and_relays_only_for_itself(cfg):

@@ -1,7 +1,9 @@
 # DMARC laboratorij – implementacija (Član 2)
 
 Ovaj dokument opisuje Python CLI aplikaciju `dmarclab` i postupak provjere
-svake faze u laboratoriju DMARC-LAB.
+svake faze u laboratoriju DMARC-LAB. Praktične upute za pokretanje i
+trenutačno stanje projekta za ostale članove tima su u
+[pokretanje.md](pokretanje.md).
 
 ## Faza 1 – konfiguracija, identitet, stanje, DNS i osnovna pošta
 
@@ -18,7 +20,12 @@ virtualnog stroja i ne zahtijeva `sudo`.
 | `dmarclab/dns_records.py` | DNS upiti (`dig`) prema 192.168.50.20 |
 | `dmarclab/mail.py` | slanje (SMTP) i dohvat (IMAPS) poruka |
 | `dmarclab/auth_results.py` | čitanje zaglavlja `Authentication-Results`, spremanje JSON rezultata |
+| `dmarclab/dkim.py` | DKIM ključ i `opendkim.conf` (faza 3) |
+| `dmarclab/dmarc.py` | `opendmarc.conf`, provjere i primjena (faza 4) |
+| `dmarclab/postfix.py` | Postfix milteri (faze 3 i 4) |
+| `dmarclab/reports.py` | MariaDB baza, uvoz HistoryFilea i XML izvještaji preko alata paketa OpenDMARC (faza 4, R5) |
 | `dmarclab/__main__.py` | naredbeni redak |
+| `attack_scenarios.py` | kontrolirani scenariji napada S1–S8 (faza 4) |
 
 ### Laboratorijska ograničenja
 
@@ -564,3 +571,290 @@ provjeravaju stvarne dozvole datoteka (755/644, umask) izvršavaju se u
 potpunosti samo na Linuxu; na VM-u ih pokreće
 `python3 -B -m pytest tests/test_dkim.py tests/test_system.py`, ako je
 pytest ondje dostupan.
+
+## Faza 4 – DMARC, OpenDMARC, napadi i izvještaji
+
+Faza 4 uvodi DMARC zapis za `tvrtka.test`, OpenDMARC na Receiveru, lanac
+miltera OpenDKIM → OpenDMARC u Postfixu, zaštitu od podmetnutih
+`Authentication-Results` zaglavlja, skriptu sa scenarijima napada i postupak
+za agregatne izvještaje. Aplikacija ni ovdje ne računa DMARC sama: zapis
+objavljuje, OpenDMARC konfigurira i pokreće, a ocjenu svake poruke daje
+OpenDMARC na Receiveru.
+
+**Stanje (10. 12. 2026.):** implementirano i jedinično testirano. Koraci
+R1–R5 izvedeni su na Receiveru uz `p=none`. Testovi politika `quarantine`
+i `reject`, S8 te usporedba prije i poslije optimizacije još nisu
+izvedeni. Tvrdnje o ponašanju poslužitelja koje nisu u stupcu „Stanje u
+laboratoriju“ ostaju očekivanja dok ih ne potvrdi laboratorijski test.
+
+| Korak | Što | Naredba / datoteka | Stanje u laboratoriju |
+|---|---|---|---|
+| R1 | DMARC zapis `_dmarc.tvrtka.test` | `dmarc publish` | objavljen `p=none; adkim=r; aspf=r` |
+| R2 | OpenDMARC (`/etc/opendmarc.conf`, servis, port 8893) | `dmarc configure` | aktivan, omogućen, sluša na 8893 |
+| R3 | Postfix na Receiveru: OpenDKIM pa OpenDMARC | `postfix milter` | `inet:127.0.0.1:8891, inet:127.0.0.1:8893` |
+| R3b | OpenDKIM uklanja lažna `Authentication-Results` (S7) | `dkim configure --remove-ar` | S7 poslan dvaput, oba puta DMARC fail; stanje zaštite pri slanju nije zabilježeno (vidi [scenarios.md](scenarios.md)) |
+| R4 | Scenariji napada S1–S8 | `attack_scenarios.py`, [scenarios.md](scenarios.md) | S1–S7 izvedeni uz `p=none`; S8 i testovi politika nisu |
+| R5 | MariaDB, uvoz HistoryFilea, XML izvještaji bez slanja, dmarcian | `dmarc db-setup`, `dmarc import`, `dmarc report`, [reporting.md](reporting.md) | izvedeno za seriju `none-r-0`: 7 zapisa, XML provjeren i učitan u dmarcian |
+| R6 | `opendmarc` u `services_active` u `lab.toml` | `lab.toml` | **nije napravljeno**; `status` zato OpenDMARC prikazuje kao INFO |
+
+### DMARC zapis
+
+Početni zapis (`_dmarc.tvrtka.test`):
+
+```
+v=DMARC1; p=none; rua=mailto:reports@tvrtka.test; adkim=r; aspf=r
+```
+
+- `p=` je politika: `none` (samo promatranje), `quarantine` ili `reject`.
+- `adkim=` i `aspf=` su usklađivanje DKIM-a i SPF-a s domenom iz `From:`:
+  `r` (relaxed) ili `s` (strict). Opcija `--alignment` postavlja oba.
+- `rua=` je uvijek `reports@<domena Sendera>`. Taj korisnik mora postojati u
+  `lab.toml`, pa agregatni izvještaji ne mogu otići izvan laboratorija.
+- Druge vrijednosti (npr. `pct`, `ruf`, druga adresa) naredba ne prihvaća.
+
+Objava koristi isti postupak kao SPF u fazi 2 (diff, `named-checkzone` u
+privremenoj datoteci, potvrda, sigurnosna kopija, upis, `rndc reload`,
+provjera da BIND poslužuje novi serijski broj i zapis, vraćanje pri grešci).
+Zapis je u vlastitom bloku:
+
+```
+; BEGIN dmarclab dmarc (managed by dmarclab, do not edit by hand)
+_dmarc IN TXT "v=DMARC1; p=none; rua=mailto:reports@tvrtka.test; adkim=r; aspf=r"
+; END dmarclab dmarc
+```
+
+Promjena politike zamjenjuje taj blok i povećava serijski broj. Ista
+politika ponovno ne mijenja ništa. `v=DMARC1` zapis izvan bloka se odbija.
+
+Na Receiveru, iz zajedničke mape:
+
+```
+python3 -B -m dmarclab dmarc publish --policy none                      # probni prikaz
+sudo python3 -B -m dmarclab dmarc publish --policy none --apply         # objava
+sudo python3 -B -m dmarclab dmarc publish --policy quarantine --apply   # promjena politike
+sudo python3 -B -m dmarclab dmarc publish --policy reject --alignment s --apply
+```
+
+`--policy` je obavezan, pa se politika nikad ne mijenja slučajno. Bez
+`--alignment` vrijedi `r`: pri prelasku na strogo usklađivanje treba svaki
+put navesti `--alignment s` (diff prije potvrde pokazuje točnu promjenu).
+
+Zona ima TTL 60 s i negativni TTL (SOA minimum) 60 s. Nakon promjene
+politike treba provjeriti što vidi sistemski resolver Receivera, preko kojeg
+će zapis čitati OpenDMARC, i po potrebi pričekati do 60 s:
+
+```
+dig @127.0.0.53 TXT _dmarc.tvrtka.test +short
+```
+
+Stanje u laboratoriju: probni prikaz `--policy none` pokrenut je na
+Receiveru (`named-checkzone` u redu, zona nepromijenjena); objava (`--apply`)
+još nije izvedena.
+
+### OpenDMARC (R2)
+
+Read-only provjere na Receiveru (koraci 0–0d) utvrdile su:
+
+- OpenDMARC 1.4.2 (`1.4.2-4.1build2`), preveden s ugrađenom SPF podrškom;
+  koristi libresolv, ne libunbound, pa problem s `.test` iz faze 3 ovdje ne
+  postoji.
+- systemd jedinica pokreće samo `/usr/sbin/opendmarc` (bez `-p`, `-c`, `-P`),
+  bez drop-in datoteka, s `User=opendmarc`, `Type=forking` i
+  `PIDFile=/run/opendmarc/opendmarc.pid`, bez sandboxa (`ProtectSystem=no`).
+- `/etc/default/opendmarc` jedinica ne koristi (datoteka je „legacy“), pa se
+  ne mijenja.
+- `/var/lib/opendmarc` nije postojao; systemd ga ne stvara.
+
+`dmarc configure` mijenja samo `/etc/opendmarc.conf`. `Socket` se mijenja u
+postojećem retku, a ostale postavke dolaze u blok:
+
+```
+Socket                  inet:8893@127.0.0.1
+
+# BEGIN dmarclab dmarc (managed by dmarclab, do not edit by hand)
+AuthservID mail.primatelj.test
+TrustedAuthservIDs mail.primatelj.test
+SPFSelfValidate true
+SPFIgnoreResults true
+HistoryFile /var/lib/opendmarc/opendmarc.dat
+RejectFailures true
+HoldQuarantinedMessages true
+FailureReports false
+# END dmarclab dmarc
+```
+
+- `AuthservID` i `TrustedAuthservIDs` su ime Receivera iz `lab.toml`, isto
+  ime koje upisuje OpenDKIM, pa OpenDMARC čita samo njegove DKIM rezultate.
+- `SPFSelfValidate true` i `SPFIgnoreResults true`: OpenDMARC sam računa SPF
+  i ne vjeruje SPF rezultatima iz dolaznih zaglavlja.
+- `RejectFailures true` i `HoldQuarantinedMessages true` samo dopuštaju
+  OpenDMARC-u da postupi prema politici iz DNS-a (`p=reject` → odbijanje,
+  `p=quarantine` → Postfixov hold red, `p=none` → samo zapis). **To je
+  očekivanje iz dokumentacije instalirane verzije, ne izmjereni rezultat**;
+  potvrđuju ga testovi politika u [scenarios.md](scenarios.md).
+- `PidFile`, `PublicSuffixList`, `Syslog`, `UMask`, `UserID`, komentari i
+  ručne postavke ostaju netaknuti.
+
+Prije bilo kakvog upisa naredba odbija rad ako:
+
+- jedinica `opendmarc` ima drop-in datoteke, `ExecStart` s `-p`, `-c` ili
+  `-P`, ili `PIDFile` različit od `/run/opendmarc/opendmarc.pid`
+  (`systemctl show`);
+- `/etc/opendmarc.conf` nije obična datoteka korisnika root koju samo root
+  smije mijenjati, a korisnik `opendmarc` čitati (servis se odmah pokreće
+  kao `opendmarc`);
+- `PidFile` u `opendmarc.conf` nije točno jednom postavljen na
+  `/run/opendmarc/opendmarc.pid`;
+- `/var/lib/opendmarc` ne postoji, nije prava mapa, ne pripada korisniku
+  `opendmarc`, vlasnik nema `rwx` ili grupa/ostali smiju pisati; ili
+  postojeći `opendmarc.dat` nije obična datoteka korisnika `opendmarc`;
+- opcija je aktivna više puta ili su oznake bloka oštećene;
+- `opendmarc -n -c` odbije novu konfiguraciju (provjerava se u privremenoj
+  datoteci 644 u mapi 755, prije upisa).
+
+dmarclab mapu, vlasnike i dozvole nikad ne mijenja sam: ispisuje naredbu
+koju treba izvesti ručno. Mapa se stvara jednom, prije prvog
+`dmarc configure`:
+
+```
+sudo install -d -o opendmarc -g opendmarc -m 750 /var/lib/opendmarc
+sudo python3 -B -m dmarclab dmarc configure            # probni prikaz (sudo: mapa je 750)
+sudo python3 -B -m dmarclab dmarc configure --apply
+```
+
+`--apply`: zabilježi stanje servisa → sigurnosna kopija `opendmarc.conf` →
+upis (vlasnik i dozvole ostaju) → `opendmarc -n -c /etc/opendmarc.conf` →
+`systemctl enable` i `restart opendmarc` → čekanje da OpenDMARC sluša na
+`127.0.0.1:8893`. Pri grešci se vraća datoteka i prethodno stanje servisa
+(prvi put: zaustavljen i onemogućen); poruka iza „Ručno:“ navodi samo ono
+što vraćanje nije uspjelo napraviti. Postfix se ovdje ne mijenja: dok se ne
+izvede R3, pošta ne prolazi kroz OpenDMARC.
+
+„Nema promjene“ se javlja samo kad je datoteka već ispravna, a servis
+aktivan, omogućen i sluša na 8893.
+
+### Postfix: OpenDKIM pa OpenDMARC (R3)
+
+Na Receiveru `postfix milter` sada postavlja:
+
+```
+smtpd_milters = inet:127.0.0.1:8891, inet:127.0.0.1:8893
+```
+
+OpenDKIM je prvi jer upisuje `dkim=` rezultat koji OpenDMARC čita.
+`non_smtpd_milters` i `milter_default_action = tempfail` se ne mijenjaju, a
+Sender se ne mijenja (samo OpenDKIM). Prihvaćaju se samo postojeće
+vrijednosti koje je postavio dmarclab (prazno, samo 8891, ili oba u tom
+redoslijedu); bilo što drugo (tuđi milter, obrnut redoslijed) se odbija.
+
+`postfix milter --apply` na Receiveru odbija rad dok **oba** porta, 8891 i
+8893, ne slušaju, jer bi uz `tempfail` Postfix zadržavao svu dolaznu poštu.
+Primjena i vraćanje su isti kao u fazi 3 (sigurnosna kopija `main.cf`,
+`postfix check`, `postfix reload`, provjera vrijednosti, vraćanje pri
+grešci).
+
+`status` na Receiveru ima i redak „OpenDMARC“ (sluša li 127.0.0.1:8893). Dok
+je `opendmarc` u `lab.toml` u `services_inactive`, redak je samo INFO; R6 ga
+premješta u `services_active` tek nakon laboratorijske provjere.
+
+### Zaštita od lažnih Authentication-Results zaglavlja (R3b)
+
+Napadač može u poruku upisati vlastito zaglavlje
+`Authentication-Results: mail.primatelj.test; dkim=pass ...`. Ako ga
+OpenDMARC pročita kao rezultat našeg OpenDKIM-a, lažna poruka mogla bi
+dobiti `dmarc=pass`. OpenDKIM na Receiveru podržava `RemoveARFrom` i
+`RemoveARAll`, ali dokumentacija instalirane verzije nije jednoznačna, pa se
+zaštita uvodi tek nakon mjerenja:
+
+1. S7 **bez zaštite** (osnovno mjerenje), uz `p=none`.
+2. `sudo python3 -B -m dmarclab dkim configure --remove-ar` (probni prikaz),
+   zatim s `--apply`. U blok `dmarclab dkim` dodaju se
+   `RemoveARFrom mail.primatelj.test` i `RemoveARAll yes`, kroz isti siguran
+   postupak kao u fazi 3 (sigurnosna kopija, `opendkim -n`,
+   `opendkim-testkey`, vraćanje pri grešci).
+3. S7 **ponovno**.
+
+Zaštita se smije proglasiti uspješnom samo ako u isporučenoj poruci nema
+podmetnutog zaglavlja, a OpenDMARC daje `dmarc=fail`. Jednom uključena
+zaštita ostaje i pri kasnijem `dkim configure` bez opcije; isključuje se
+samo ručno (vraćanjem sigurnosne kopije). Opcija je dopuštena samo na
+Receiveru.
+
+### Izvještaji (R5)
+
+Tri naredbe, samo na Receiveru i uz sudo. Bez `--apply` samo provjeravaju;
+s `--apply` traže potvrdu. Postupak, sigurnosne provjere i popis onoga što
+NIJE PROVJERENO opisani su u [reporting.md](reporting.md).
+
+| Naredba | Što radi |
+|---|---|
+| `dmarc db-setup` | stvara `/root/.opendmarc-db` (root:root 600), učitava shemu paketa, stvara korisnika `opendmarc` s pravima samo na bazu `opendmarc` i provjerava prijavu; odbija postojeću bazu ili korisnika; ograničeno vraćanje |
+| `dmarc import <arhiva> --series <naziv>` | kopira arhivirani HistoryFile (izvornik se samo čita), uvozi kopiju s `opendmarc-import` i provjerava broj poruka; tri zaštite od dvostrukog uvoza |
+| `dmarc report --series <naziv> --interval <s>` | `opendmarc-reports --test` u novoj mapi, provjera da se baza nije promijenila, provjera da XML sadrži samo laboratorijske domene i IP adrese, kopija samo uz `--copy-to` |
+
+Odluke:
+- `opendmarc-importstats` se nikad ne poziva, jer nakon uspješnog uvoza
+  briše arhivu.
+- Lozinka ide samo kroz stdin, privremenu datoteku s opcijama klijenta (600)
+  ili varijablu `OPENDMARC_PASSWORD` procesa; nikad kroz argumente ni u
+  ispis.
+- Rotacija živog HistoryFilea nije dio CLI-ja dok se ponašanje OpenDMARC-a
+  nakon rotacije ne izmjeri.
+- Slanje izvještaja e-poštom nije dio CLI-ja.
+
+Postojeća arhiva `opendmarc.dat.OLD.6073` uvozi se kao zasebna serija
+`none-r-0`.
+
+### Redoslijed u laboratoriju (Receiver, iz `/mnt/dmarc`)
+
+```
+python3 -B -m dmarclab dmarc publish --policy none
+sudo python3 -B -m dmarclab dmarc publish --policy none --apply
+dig @127.0.0.53 TXT _dmarc.tvrtka.test +short
+
+sudo install -d -o opendmarc -g opendmarc -m 750 /var/lib/opendmarc
+sudo python3 -B -m dmarclab dmarc configure
+sudo python3 -B -m dmarclab dmarc configure --apply
+ss -ltn | grep -E ':(8891|8893) '
+sudo journalctl -u opendmarc -n 30 --no-pager
+
+python3 -B -m dmarclab postfix milter
+sudo python3 -B -m dmarclab postfix milter --apply
+postconf -h smtpd_milters
+python3 -B -m dmarclab status
+```
+
+Zatim scenariji i politike prema [scenarios.md](scenarios.md), a izvještaji
+prema [reporting.md](reporting.md).
+
+### Provjera faze 4 u laboratoriju
+
+Stanje 10. 12. 2026. (dokazi u `results/`, vidi
+[scenarios.md](scenarios.md) i [reporting.md](reporting.md)):
+- **Korak 1:** potvrđen (`r1-publish.txt`).
+- **Korak 2:** potvrđeni su aktivan i omogućen servis i port 8893
+  (`r2-configure.txt`). OpenDMARC je pisao HistoryFile, a arhiva ima
+  7 zapisa. Ponovni `dmarc configure` i `journalctl` nisu zabilježeni.
+- **Korak 3:** potvrđen (`r3-postfix.txt`).
+- **Korak 4:** potvrđen (S1: `dkim=pass`, `spf=pass`, `dmarc=pass`).
+- **Koraci 5 i 6:** još nisu izvedeni.
+
+1. `dmarc publish --apply`: `dig` vraća zapis s `p=none`.
+2. `dmarc configure --apply`: `opendmarc` aktivan i omogućen, 8893 sluša,
+   `journalctl -u opendmarc` bez grešaka; ponovni `dmarc configure` javlja
+   „Nema promjene“; `stat /var/lib/opendmarc` i nakon prve poruke
+   `stat /var/lib/opendmarc/opendmarc.dat` (vlasnik `opendmarc`).
+3. `postfix milter --apply`: `smtpd_milters` u redoslijedu 8891, 8893.
+4. S1 isporučena s `dkim=pass` i `dmarc=pass` (`mail fetch --user korisnik`).
+5. Testovi politika i S7 prema [scenarios.md](scenarios.md).
+6. Tek tada R6: `opendmarc` iz `services_inactive` u `services_active` za
+   Receiver u `lab.toml`.
+
+### Testovi (Windows)
+
+`python -m pytest`: 443 prolaza, 2 preskočena (POSIX test dozvola i test
+simboličke poveznice, koje Windows bez prava ne dopušta).
+Nove datoteke testova: `tests/test_dmarc.py`, `tests/test_mail.py`,
+`tests/test_attack_scenarios.py`, `tests/test_reports.py`; proširene:
+`test_cli.py`, `test_dkim.py`, `test_dns_records.py`, `test_postfix.py`,
+`test_system.py`.

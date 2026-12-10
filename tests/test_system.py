@@ -296,3 +296,58 @@ def test_status_port_matches_the_dkim_milter_port():
     from dmarclab import dkim
 
     assert system.OPENDKIM_MILTER_PORT == dkim.MILTER_PORT
+
+
+@pytest.mark.parametrize(("listed_active", "listening", "level"), [
+    (True, True, system.OK),
+    (True, False, system.ERROR),
+    (False, True, system.INFO),           # opendmarc still listed as inactive in lab.toml (until R6)
+    (False, False, system.INFO),
+])
+def test_opendmarc_listener_line(monkeypatch, cfg, listed_active, listening, level):
+    from dataclasses import replace
+
+    receiver = cfg.vms["receiver"]
+    active = (*receiver.services_active, "opendmarc") if listed_active else receiver.services_active
+    ports = []
+    monkeypatch.setattr(system, "port_open", lambda ip, port, timeout=3: ports.append(port) or listening)
+    line = system._opendmarc_listener_line(replace(receiver, services_active=active))
+    assert line.level == level and line.category == "OpenDMARC" and "127.0.0.1:8893" in line.message
+    assert ports == [8893]
+
+
+def test_status_port_matches_the_dmarc_milter_port():
+    from dmarclab import dmarc
+
+    assert system.OPENDMARC_MILTER_PORT == dmarc.MILTER_PORT
+
+
+def test_run_keeps_the_old_call_unchanged(monkeypatch):
+    seen = {}
+
+    def fake_run(args, **kwargs):
+        seen.update(kwargs)
+        return system.subprocess.CompletedProcess(args, 0, "izlaz", "")
+    monkeypatch.setattr(system.subprocess, "run", fake_run)
+    result = system.run(["echo", "x"])
+    assert (result.returncode, result.stdout) == (0, "izlaz")
+    assert seen["input"] is None and seen["env"] is None and seen["cwd"] is None
+
+
+def test_run_passes_stdin_environment_and_folder_to_the_child(tmp_path):
+    code = ("import os, sys; print(sys.stdin.read() + '|' + os.environ['DMARCLAB_TEST_VALUE'] + '|' + os.getcwd() "
+            "+ '|' + str('PATH' in os.environ))")
+    result = system.run([sys.executable, "-c", code], input="ulaz", env={"DMARCLAB_TEST_VALUE": "tajna"},
+                        cwd=tmp_path)
+    stdin_text, value, folder, kept_path = result.stdout.strip().split("|")
+    assert (stdin_text, value, kept_path) == ("ulaz", "tajna", "True")
+    assert os.path.samefile(folder, tmp_path)
+
+
+def test_run_never_logs_stdin_or_environment(monkeypatch, caplog):
+    monkeypatch.setattr(system.subprocess, "run",
+                        lambda args, **kwargs: system.subprocess.CompletedProcess(args, 0, "", ""))
+    with caplog.at_level("DEBUG", logger="dmarclab.system"):
+        result = system.run(["mariadb"], input="IDENTIFIED BY 'tajna1'", env={"OPENDMARC_PASSWORD": "tajna2"})
+    assert "tajna" not in caplog.text and "mariadb" in caplog.text
+    assert "tajna" not in " ".join(result.args)

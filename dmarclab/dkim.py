@@ -244,17 +244,20 @@ class OpenDkimConfigError(DmarcLabError):
     """opendkim.conf cannot be edited safely."""
 
 
-def set_config_keys(text: str, settings: dict[str, str | None], disabled_note: str) -> str:
-    """Set OpenDKIM options and return the new configuration text.
+def set_config_keys(
+    text: str, settings: dict[str, str | None], disabled_note: str, block: str = CONFIG_BLOCK
+) -> str:
+    """Set milter options ("Key value" lines) and return the new configuration text.
 
-    An option that is already active outside the dmarclab block is changed in
-    place; a missing one is added to the '# BEGIN dmarclab dkim' block. A value
+    An option that is already active outside the '# BEGIN dmarclab <block>'
+    block is changed in place; a missing one is added to that block. A value
     of None disables an active option by commenting it out, with
     `disabled_note` as the reason. Options that are active more than once are
-    refused, so OpenDKIM never sees two different values.
+    refused, so the milter never sees two different values. `block` defaults
+    to the OpenDKIM block; opendmarc.conf uses its own "dmarc" block.
     """
     lines = text.splitlines(keepends=True)
-    inside = _block_line_numbers(lines)
+    inside = _block_line_numbers(lines, block)
     block_records: list[str] = []
 
     for key, value in settings.items():
@@ -280,7 +283,7 @@ def set_config_keys(text: str, settings: dict[str, str | None], disabled_note: s
         elif match.group(2) != value:
             lines[index] = f"{match.group(1)}{value}{ending}"
 
-    return dns_records.set_managed_block("".join(lines), CONFIG_BLOCK, block_records, None, comment="#")
+    return dns_records.set_managed_block("".join(lines), block, block_records, None, comment="#")
 
 
 def _option_name(line: str) -> str | None:
@@ -290,14 +293,14 @@ def _option_name(line: str) -> str | None:
     return stripped.split(None, 1)[0].lower()
 
 
-def _block_line_numbers(lines: list[str]) -> set[int]:
-    begins = [i for i, line in enumerate(lines) if line.startswith(f"# BEGIN dmarclab {CONFIG_BLOCK}")]
-    ends = [i for i, line in enumerate(lines) if line.startswith(f"# END dmarclab {CONFIG_BLOCK}")]
+def _block_line_numbers(lines: list[str], block: str = CONFIG_BLOCK) -> set[int]:
+    begins = [i for i, line in enumerate(lines) if line.startswith(f"# BEGIN dmarclab {block}")]
+    ends = [i for i, line in enumerate(lines) if line.startswith(f"# END dmarclab {block}")]
     if not begins and not ends:
         return set()
     if len(begins) == 1 and len(ends) == 1 and begins[0] < ends[0]:
         return set(range(begins[0], ends[0] + 1))
-    raise OpenDkimConfigError(f"Oznake bloka 'dmarclab {CONFIG_BLOCK}' nisu ispravne (nedostaju ili su udvostručene).")
+    raise OpenDkimConfigError(f"Oznake bloka 'dmarclab {block}' nisu ispravne (nedostaju ili su udvostručene).")
 
 
 # --------------------------------------------------------------------------
@@ -370,8 +373,20 @@ OPENDKIM_SOCKET = f"inet:{MILTER_PORT}@127.0.0.1"
 TRUST_ANCHOR_NOTE = "disabled by dmarclab: the isolated lab has no DNSSEC and cannot reach the DNS root"
 
 
-def opendkim_settings(cfg: LabConfig, role: str) -> dict[str, str | None]:
-    """opendkim.conf options for the Sender (sign only) or the Receiver (verify only)."""
+# Receiver only, after the S7 baseline: remove incoming Authentication-Results
+# headers that claim to come from the Receiver itself, so that OpenDMARC can
+# trust only what OpenDKIM writes. The effect is proven by S7, not assumed.
+REMOVE_AR_KEYS = ("RemoveARFrom", "RemoveARAll")
+
+
+def opendkim_settings(cfg: LabConfig, role: str, remove_ar: bool = False) -> dict[str, str | None]:
+    """opendkim.conf options for the Sender (sign only) or the Receiver (verify only).
+
+    With `remove_ar` the Receiver also gets RemoveARFrom <its hostname> and
+    RemoveARAll yes (forged Authentication-Results protection, S7).
+    """
+    if remove_ar and role != "receiver":
+        raise OpenDkimConfigError("Uklanjanje Authentication-Results zaglavlja postavlja se samo na Receiveru.")
     common: dict[str, str | None] = {
         "Socket": OPENDKIM_SOCKET,
         # OpenDKIM resolves DNS with its own libunbound. Nameservers only ADDS
@@ -396,7 +411,9 @@ def opendkim_settings(cfg: LabConfig, role: str) -> dict[str, str | None]:
             **resolver,
         }
     if role == "receiver":
-        return {**common, "Mode": "v", "AuthservID": cfg.vms["receiver"].hostname, **resolver}
+        receiver = cfg.vms["receiver"].hostname
+        remove: dict[str, str | None] = {"RemoveARFrom": receiver, "RemoveARAll": "yes"} if remove_ar else {}
+        return {**common, "Mode": "v", "AuthservID": receiver, **remove, **resolver}
     raise OpenDkimConfigError(f"OpenDKIM se konfigurira samo na Senderu i Receiveru, ne na '{role}'.")
 
 
@@ -419,13 +436,25 @@ class ConfigChange:
         return not self.exists or self.old_text != self.new_text
 
 
-def plan_opendkim_config(cfg: LabConfig, role: str, path: Path = CONFIG_PATH) -> ConfigChange:
-    """Compute the new opendkim.conf for this role without writing anything."""
+def plan_opendkim_config(cfg: LabConfig, role: str, path: Path = CONFIG_PATH, remove_ar: bool = False) -> ConfigChange:
+    """Compute the new opendkim.conf for this role without writing anything.
+
+    Once the Authentication-Results protection is in the file, a later run
+    without `remove_ar` keeps it (it is never dropped silently).
+    """
     try:
         old_text = path.read_text(encoding="utf-8")
     except OSError as exc:
         raise OpenDkimConfigError(f"Datoteku {path} nije moguće pročitati: {exc}") from None
-    return ConfigChange(path, old_text, set_config_keys(old_text, opendkim_settings(cfg, role), TRUST_ANCHOR_NOTE))
+    remove_ar = remove_ar or (role == "receiver" and remove_ar_active(old_text))
+    settings = opendkim_settings(cfg, role, remove_ar)
+    return ConfigChange(path, old_text, set_config_keys(old_text, settings, TRUST_ANCHOR_NOTE))
+
+
+def remove_ar_active(text: str) -> bool:
+    """Is RemoveARFrom or RemoveARAll set (not commented out) in this opendkim.conf text?"""
+    names = {key.lower() for key in REMOVE_AR_KEYS}
+    return any(_option_name(line) in names for line in text.splitlines())
 
 
 def plan_unbound_config(path: Path = UNBOUND_CONFIG_PATH) -> ConfigChange:

@@ -97,3 +97,20 @@ Prije promjena preporučuje se snapshot vlastite kopije.
 
 Napomena: provjere su provedene na izvornim virtualnim strojevima.
 Nakon izvoza potrebno je provjeriti uvezenu kopiju na drugom računalu.
+
+8. STANJE PROJEKTA I UPUTE ZA ČLANOVE TIMA (dopuna, 10.12.2026.)
+Član 2: SPF, DKIM i DMARC (p=none) implementirani su i provjereni u
+laboratoriju. OpenDKIM radi na Senderu i Receiveru, a OpenDMARC na
+Receiveru. Scenariji S1–S7 izvedeni su uz p=none. MariaDB baza za
+izvještaje je postavljena, a prvi XML izvještaj izrađen je i učitan u
+dmarcian.
+Još nije testirano: politike p=quarantine i p=reject, ponavljanje
+napada nakon promjene politike, S8 i usporedba prije i poslije
+optimizacije.
+Upute za pokretanje, provjere i sigurno korištenje alata:
+  docs/pokretanje.md   – ulazna točka za sve članove
+  docs/scenarios.md    – scenariji napada i testovi politika (Član 3)
+  docs/reporting.md    – baza, uvoz, XML izvještaji, dmarcian (Član 4)
+  docs/implementation.md – tehnički opis implementacije (Član 2)
+Ne pokretati opendmarc-importstats: ta skripta nakon uspješnog uvoza
+briše HistoryFile. Za uvoz koristiti dmarc import (docs/reporting.md).

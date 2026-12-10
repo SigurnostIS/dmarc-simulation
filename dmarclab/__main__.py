@@ -10,7 +10,7 @@ import sys
 from email.message import Message
 from pathlib import Path
 
-from . import auth_results, dkim, dmarc, dns_records, mail, postfix, system
+from . import auth_results, dkim, dmarc, dns_records, mail, postfix, reports, system
 from .config import DEFAULT_CONFIG_PATH, DmarcLabError, LabConfig, load_config
 
 PASSWORD_ENV = "DMARCLAB_PASSWORD"
@@ -307,6 +307,33 @@ def cmd_dmarc_configure(cfg: LabConfig, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_dmarc_db_setup(cfg: LabConfig, args: argparse.Namespace) -> int:
+    system.require_role(cfg, "receiver")
+    _require_root(f"MariaDB kao root i datoteka {reports.PASSWORD_FILE}")
+    plan = reports.plan_db_setup()
+    print(f"Shema paketa: {plan.schema_path} (SHA-256 {plan.schema_sha256})")
+    print(f"MariaDB: baza {reports.DB_NAME} i korisnik {reports.DB_USER} ne postoje.")
+    if plan.password_file_exists:
+        print(f"Lozinka: {plan.password_file} postoji i ispravna je (root:root 600); koristi se ona. "
+              "Sadržaj se ne ispisuje.")
+    else:
+        print(f"Lozinka: {plan.password_file} ne postoji; bit će stvorena (root:root 600, 48 heksadecimalnih "
+              "znakova). Sadržaj se ne ispisuje.")
+    print("Plan: 1) učitati shemu paketa, 2) CREATE USER "
+          f"'{reports.DB_USER}'@'{reports.DB_HOST}' i GRANT ALL ON {reports.DB_NAME}.* (SQL kroz stdin), "
+          f"3) prijava kao {reports.DB_USER} i provjera tablica.")
+    if not args.apply:
+        print("Probni prikaz (dry-run): ništa nije promijenjeno. Za primjenu pokrenite ponovno s --apply.")
+        return EXIT_OK
+    if not system.confirm(f"Stvoriti bazu i korisnika {reports.DB_NAME}?"):
+        print("Odustano: ništa nije promijenjeno.")
+        return EXIT_ERROR
+    tables = reports.apply_db_setup(plan)
+    print(f"Baza {reports.DB_NAME} je pripremljena; prijava kao {reports.DB_USER} uspjela. "
+          f"Tablice: {', '.join(tables)}")
+    return EXIT_OK
+
+
 def _publish_zone_change(
     cfg: LabConfig,
     args: argparse.Namespace,
@@ -463,6 +490,12 @@ def build_parser() -> argparse.ArgumentParser:
     dmarc_configure.add_argument("--apply", action="store_true",
                                  help="stvarno primijeni izmjenu i pokreni opendmarc (potrebni sudo i potvrda)")
     dmarc_configure.set_defaults(func=cmd_dmarc_configure)
+
+    db_setup = dmarc_commands.add_parser(
+        "db-setup", help="stvori MariaDB bazu i korisnika opendmarc iz sheme paketa (samo Receiver, sudo; "
+                         "zadano: samo provjera)")
+    db_setup.add_argument("--apply", action="store_true", help="stvarno stvori bazu i korisnika (potrebna potvrda)")
+    db_setup.set_defaults(func=cmd_dmarc_db_setup)
 
     postfix_parser = commands.add_parser("postfix", help="povezivanje Postfixa s milterima (Sender i Receiver)")
     postfix_commands = postfix_parser.add_subparsers(dest="postfix_command", required=True, metavar="naredba")

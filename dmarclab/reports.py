@@ -17,9 +17,12 @@ the HistoryFile archive it imported.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
+import secrets
 import stat
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -33,6 +36,11 @@ DB_NAME = "opendmarc"
 DB_USER = "opendmarc"
 DB_HOST = "localhost"
 MARIADB_SERVICE = "mariadb"
+SCHEMA_FILE = Path("/usr/share/dbconfig-common/data/opendmarc/install/mysql")
+SCHEMA_MARKER = f"CREATE DATABASE IF NOT EXISTS {DB_NAME};"
+# Tables of the package schema that opendmarc-import and opendmarc-reports use.
+REQUIRED_TABLES = frozenset({"domains", "ipaddr", "messages", "reporters", "requests", "signatures"})
+TABLE_NAME = re.compile(r"[a-z_]+")
 REDACTED = "***"
 
 
@@ -135,3 +143,139 @@ def require_mariadb() -> None:
     active, _ = system.service_state(MARIADB_SERVICE)
     if active != "active":
         raise ReportsError(f"Servis {MARIADB_SERVICE} nije aktivan ({active}).")
+
+
+@dataclass(frozen=True)
+class SetupPlan:
+    schema_path: Path
+    schema_text: str
+    schema_sha256: str
+    password_file: Path
+    password_file_exists: bool
+
+
+def plan_db_setup(schema_path: Path = SCHEMA_FILE, password_file: Path = PASSWORD_FILE) -> SetupPlan:
+    """Check that the database can be set up from scratch; nothing is changed.
+
+    An existing opendmarc database or user is refused, not reused or
+    repaired: what it holds and who made it must be agreed on first. An
+    existing password file is reused only if it passes read_db_password().
+    """
+    require_mariadb()
+    try:
+        info = schema_path.lstat()
+        schema_text = schema_path.read_text(encoding="utf-8") if stat.S_ISREG(info.st_mode) else ""
+    except (OSError, UnicodeError) as exc:
+        raise ReportsError(f"Shemu paketa {schema_path} nije moguće pročitati ({exc}).") from None
+    if SCHEMA_MARKER not in schema_text:
+        raise ReportsError(f"{schema_path} nije očekivana shema paketa (nema '{SCHEMA_MARKER}').")
+    state = db_state()
+    existing = [what for what, exists in ((f"baza {DB_NAME}", state.database_exists),
+                                          (f"korisnik {DB_USER}", state.user_exists)) if exists]
+    if existing:
+        raise ReportsError(
+            f"MariaDB: {' i '.join(existing)} već postoji. dmarclab ih ne mijenja, ne briše i ne koristi "
+            "ponovno; dogovorite se što s njima prije nastavka."
+        )
+    password_file_exists = os.path.lexists(password_file)
+    if password_file_exists:
+        read_db_password(password_file)              # must be safe and well-formed to be reused
+    return SetupPlan(schema_path, schema_text, hashlib.sha256(schema_text.encode()).hexdigest(),
+                     password_file, password_file_exists)
+
+
+def create_user_sql(password: str) -> str:
+    """SQL that creates the database user; it contains the password, so it only ever goes to stdin."""
+    if not PASSWORD_PATTERN.fullmatch(password):
+        raise ReportsError("Lozinka nema očekivani oblik; korisnik nije stvoren.")
+    return (f"CREATE USER '{DB_USER}'@'{DB_HOST}' IDENTIFIED BY '{password}';\n"
+            f"GRANT ALL ON `{DB_NAME}`.* TO '{DB_USER}'@'{DB_HOST}';\n")
+
+
+def apply_db_setup(plan: SetupPlan) -> tuple[str, ...]:
+    """Create the password file (if missing), the schema and the user; return the tables.
+
+    The database and the user did not exist when the plan was made, so on
+    any failure everything that exists afterwards was made by this run:
+    rollback_db_setup() removes the user, the database if it is still
+    empty, and the password file only if this run created it.
+    """
+    created: system.CreatedFile | None = None
+    password: str | None = None
+    try:
+        if not plan.password_file_exists:
+            content = (secrets.token_hex(24) + "\n").encode("ascii")
+            created = system.create_file(plan.password_file, content, 0o600)
+        password = read_db_password(plan.password_file)
+        root_query(plan.schema_text, timeout=120)
+        root_query(create_user_sql(password), secret=password)
+        tables = user_tables(password)
+        missing = sorted(REQUIRED_TABLES - set(tables))
+        if missing:
+            raise ReportsError(f"Nakon učitavanja sheme nedostaju tablice: {', '.join(missing)}")
+        return tables
+    except BaseException as exc:
+        leftovers = rollback_db_setup(created)
+        message = ("Vraćanje nije potpuno; ručno provjerite:\n- " + "\n- ".join(leftovers) if leftovers
+                   else "Sve što je ovo pokretanje stvorilo je uklonjeno.")
+        if not isinstance(exc, Exception):
+            exc.add_note(message)
+            raise
+        raise ReportsError(f"Priprema baze nije uspjela: {redact(str(exc), password)}\n{message}") from None
+
+
+def user_tables(password: str) -> tuple[str, ...]:
+    """Log in as the opendmarc user (as the package tools will) and list the tables.
+
+    The password goes into a client option file in a private temporary
+    folder (700, file 600) that is removed right after, not into arguments.
+    """
+    with tempfile.TemporaryDirectory(prefix="dmarclab-") as folder:
+        options = Path(folder) / "client.cnf"
+        system.create_file(options, f"[client]\nuser={DB_USER}\npassword={password}\n".encode("ascii"), 0o600)
+        result = system.run(["mariadb", f"--defaults-extra-file={options}", f"--host={DB_HOST}",
+                             "--batch", "--skip-column-names", DB_NAME], input="SHOW TABLES;\n")
+    if result.returncode != 0:
+        detail = redact((result.stderr or result.stdout).strip(), password)
+        raise ReportsError(f"Prijava kao {DB_USER} nije uspjela: {detail}")
+    return tuple(line for line in result.stdout.splitlines() if line)
+
+
+def rollback_db_setup(created: system.CreatedFile | None) -> list[str]:
+    """Undo a failed apply_db_setup(); return what is left to do by hand (empty if nothing).
+
+    Every step is attempted. A database that already holds rows is never
+    dropped: something other than this run must have written them.
+    """
+    leftovers: list[str] = []
+    try:
+        state = db_state()
+    except DmarcLabError as exc:
+        state = None
+        leftovers.append(f"stanje baze i korisnika nije moguće provjeriti ({exc})")
+    if state is not None and state.user_exists:
+        try:
+            root_query(f"DROP USER '{DB_USER}'@'{DB_HOST}';")
+        except DmarcLabError as exc:
+            leftovers.append(f"korisnik {DB_USER} nije uklonjen ({exc})")
+    if state is not None and state.database_exists:
+        leftovers += _drop_empty_database(state.tables)
+    if created is not None:
+        try:
+            system.remove_created_file(created)
+        except (DmarcLabError, OSError) as exc:
+            leftovers.append(f"{created.path} nije uklonjena ({exc})")
+    return leftovers
+
+
+def _drop_empty_database(tables: tuple[str, ...]) -> list[str]:
+    try:
+        if not all(TABLE_NAME.fullmatch(table) for table in tables):
+            raise ReportsError(f"neočekivana imena tablica: {', '.join(tables)}")
+        counts = root_query("".join(f"SELECT COUNT(*) FROM `{DB_NAME}`.`{t}`;\n" for t in tables)) if tables else []
+        if any(row[0] != "0" for row in counts):
+            return [f"baza {DB_NAME} sadrži podatke, pa nije obrisana"]
+        root_query(f"DROP DATABASE `{DB_NAME}`;")
+    except DmarcLabError as exc:
+        return [f"baza {DB_NAME} nije uklonjena ({exc})"]
+    return []

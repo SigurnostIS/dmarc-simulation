@@ -544,3 +544,38 @@ def test_dkim_configure_remove_ar_only_on_the_receiver(opendkim_vm, capsys):
 def test_dkim_configure_without_remove_ar_does_not_ask_for_it(opendkim_vm, capsys):
     assert cli.main(["dkim", "configure"]) == cli.EXIT_OK
     assert opendkim_vm["remove_ar"] == [False] and "RemoveAR" not in capsys.readouterr().out
+
+
+@pytest.fixture
+def reports_receiver(monkeypatch):
+    monkeypatch.setattr(system, "require_role", lambda cfg, *roles: cfg.vms[roles[0]])
+    monkeypatch.setattr(cli, "_running_as_root", lambda: True)
+    plan = cli.reports.SetupPlan(Path("/usr/share/x/mysql"), "", "ab" * 32, Path("/root/.opendmarc-db"), False)
+    monkeypatch.setattr(cli.reports, "plan_db_setup", lambda: plan)
+    monkeypatch.setattr(cli.reports, "apply_db_setup", lambda plan: pytest.fail("apply must not run"))
+
+
+def test_db_setup_requires_root_even_for_the_dry_run(reports_receiver, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_running_as_root", lambda: False)
+    monkeypatch.setattr(cli.reports, "plan_db_setup", lambda: pytest.fail("must not plan"))
+    assert cli.main(["dmarc", "db-setup"]) == 1
+    assert "sudo" in capsys.readouterr().err
+
+
+def test_db_setup_dry_run_changes_nothing(reports_receiver, capsys):
+    assert cli.main(["dmarc", "db-setup"]) == 0
+    out = capsys.readouterr().out
+    assert "bit će stvorena" in out and "dry-run" in out
+
+
+def test_db_setup_apply_stops_when_not_confirmed(reports_receiver, monkeypatch, capsys):
+    monkeypatch.setattr(system, "confirm", lambda question: False)
+    assert cli.main(["dmarc", "db-setup", "--apply"]) == 1
+    assert "Odustano" in capsys.readouterr().out
+
+
+def test_db_setup_apply_runs_after_confirmation(reports_receiver, monkeypatch, capsys):
+    monkeypatch.setattr(system, "confirm", lambda question: True)
+    monkeypatch.setattr(cli.reports, "apply_db_setup", lambda plan: ("messages", "requests"))
+    assert cli.main(["dmarc", "db-setup", "--apply"]) == 0
+    assert "messages, requests" in capsys.readouterr().out

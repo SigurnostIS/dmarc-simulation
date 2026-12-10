@@ -334,6 +334,35 @@ def cmd_dmarc_db_setup(cfg: LabConfig, args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_dmarc_import(cfg: LabConfig, args: argparse.Namespace) -> int:
+    system.require_role(cfg, "receiver")
+    _require_root(f"čitanje {dmarc.HISTORY_DIR}, MariaDB kao root i datoteka {reports.PASSWORD_FILE}")
+    archive = reports.read_archive(args.archive)
+    print(f"Arhiva: {archive.path} ({archive.size} B, SHA-256 {archive.sha256})")
+    print(f"Zapisi (job): {len(archive.jobs)}: {', '.join(archive.jobs)}")
+    plan = reports.plan_import(archive, args.series)
+    print(f"Serija: {plan.series}; kopija: {plan.copy_path} "
+          f"({'već postoji i jednaka je izvorniku' if plan.copy_exists else 'bit će stvorena, root:root 600'})")
+    print(f"Baza: {plan.messages_before} poruka; nijedna oznaka iz arhive nije u bazi; arhiva nije na popisu "
+          f"{reports.LEDGER_FILE}.")
+    print(f"Naredba: opendmarc-import --verbose --input={plan.copy_path} "
+          f"(lozinka preko {reports.PASSWORD_ENV}, ne u argumentima)")
+    print("Izvorna arhiva se samo čita: ne mijenja se, ne premješta i ne briše.")
+    if not args.apply:
+        print("Probni prikaz (dry-run): ništa nije promijenjeno. Za uvoz pokrenite ponovno s --apply.")
+        return EXIT_OK
+    if not system.confirm(f"Uvesti {len(archive.jobs)} zapisa kao seriju '{plan.series}'?"):
+        print("Odustano: ništa nije promijenjeno.")
+        return EXIT_ERROR
+    result = reports.apply_import(plan)
+    if result.output:
+        print(result.output)
+    print(f"Uvezeno: poruka u bazi {result.messages_before} -> {result.messages_after} "
+          f"(+{result.messages_after - result.messages_before}, jednako broju zapisa u arhivi).")
+    print(f"Kopija: {result.copy_path}; zapisano u {reports.LEDGER_FILE}. Izvornik {archive.path} je nepromijenjen.")
+    return EXIT_OK
+
+
 def _publish_zone_change(
     cfg: LabConfig,
     args: argparse.Namespace,
@@ -496,6 +525,16 @@ def build_parser() -> argparse.ArgumentParser:
                          "zadano: samo provjera)")
     db_setup.add_argument("--apply", action="store_true", help="stvarno stvori bazu i korisnika (potrebna potvrda)")
     db_setup.set_defaults(func=cmd_dmarc_db_setup)
+
+    dmarc_import = dmarc_commands.add_parser(
+        "import", help="uvezi arhivirani OpenDMARC HistoryFile u bazu preko opendmarc-import (samo Receiver, "
+                       "sudo; zadano: samo provjera)")
+    dmarc_import.add_argument("archive", type=Path,
+                              help=f"arhiva izravno u {dmarc.HISTORY_DIR} (npr. opendmarc.dat.OLD.6073); "
+                                   "ostaje nepromijenjena")
+    dmarc_import.add_argument("--series", required=True, help="naziv serije mjerenja, npr. none-r-0")
+    dmarc_import.add_argument("--apply", action="store_true", help="stvarno uvezi (potrebna potvrda)")
+    dmarc_import.set_defaults(func=cmd_dmarc_import)
 
     postfix_parser = commands.add_parser("postfix", help="povezivanje Postfixa s milterima (Sender i Receiver)")
     postfix_commands = postfix_parser.add_subparsers(dest="postfix_command", required=True, metavar="naredba")

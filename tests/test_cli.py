@@ -579,3 +579,36 @@ def test_db_setup_apply_runs_after_confirmation(reports_receiver, monkeypatch, c
     monkeypatch.setattr(cli.reports, "apply_db_setup", lambda plan: ("messages", "requests"))
     assert cli.main(["dmarc", "db-setup", "--apply"]) == 0
     assert "messages, requests" in capsys.readouterr().out
+
+
+@pytest.fixture
+def import_receiver(monkeypatch):
+    monkeypatch.setattr(system, "require_role", lambda cfg, *roles: cfg.vms[roles[0]])
+    monkeypatch.setattr(cli, "_running_as_root", lambda: True)
+    archive = cli.reports.HistoryArchive(Path("/var/lib/opendmarc/opendmarc.dat.OLD.6073"), "cd" * 32, 100,
+                                         ("A1", "B2"))
+    plan = cli.reports.ImportPlan(archive, "none-r-0", Path("/var/lib/opendmarc/archive/none-r-0.dat"), False, 0)
+    monkeypatch.setattr(cli.reports, "read_archive", lambda path: archive)
+    monkeypatch.setattr(cli.reports, "plan_import", lambda archive, series: plan)
+    monkeypatch.setattr(cli.reports, "apply_import", lambda plan: pytest.fail("apply must not run"))
+    return plan
+
+
+def test_import_needs_a_series(capsys):
+    with pytest.raises(SystemExit):
+        cli.main(["dmarc", "import", "/var/lib/opendmarc/opendmarc.dat.OLD.6073"])
+
+
+def test_import_dry_run_changes_nothing(import_receiver, capsys):
+    assert cli.main(["dmarc", "import", "/var/lib/opendmarc/opendmarc.dat.OLD.6073", "--series", "none-r-0"]) == 0
+    out = capsys.readouterr().out
+    assert "A1, B2" in out and "dry-run" in out and "--input=" in out and "none-r-0.dat" in out
+
+
+def test_import_apply_runs_after_confirmation(import_receiver, monkeypatch, capsys):
+    monkeypatch.setattr(system, "confirm", lambda question: True)
+    result = cli.reports.ImportResult(import_receiver.copy_path, 0, 2, "")
+    monkeypatch.setattr(cli.reports, "apply_import", lambda plan: result)
+    assert cli.main(["dmarc", "import", "/var/lib/opendmarc/opendmarc.dat.OLD.6073", "--series", "none-r-0",
+                     "--apply"]) == 0
+    assert "0 -> 2 (+2" in capsys.readouterr().out

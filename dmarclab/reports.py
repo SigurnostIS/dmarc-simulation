@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import system
+from .dmarc import HISTORY_DIR, HISTORY_FILE
 from .config import DmarcLabError
 
 PASSWORD_FILE = Path("/root/.opendmarc-db")
@@ -279,3 +280,179 @@ def _drop_empty_database(tables: tuple[str, ...]) -> list[str]:
     except DmarcLabError as exc:
         return [f"baza {DB_NAME} nije uklonjena ({exc})"]
     return []
+
+
+# --- Importing an archived HistoryFile -----------------------------------------------------------
+
+LIVE_HISTORY_FILE = HISTORY_FILE
+ARCHIVE_DIR = HISTORY_DIR / "archive"
+LEDGER_FILE = ARCHIVE_DIR / "imported.txt"
+SERIES_NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
+JOB_ID = re.compile(r"[A-Za-z0-9]{1,128}")
+IMPORT_TIMEOUT = 600
+
+
+def check_series(name: str) -> str:
+    if not SERIES_NAME.fullmatch(name):
+        raise ReportsError(f"Naziv serije '{name}' nije dopušten: mala slova, brojke i '-', do 40 znakova.")
+    return name
+
+
+@dataclass(frozen=True)
+class HistoryArchive:
+    path: Path
+    sha256: str
+    size: int
+    jobs: tuple[str, ...]
+
+
+def read_archive(path: Path, history_dir: Path = HISTORY_DIR) -> HistoryArchive:
+    """Read an archived HistoryFile without changing it; refuse anything but a plain archive file.
+
+    Only a regular file directly in the OpenDMARC folder is accepted, and
+    never the live HistoryFile, which OpenDMARC may be writing to.
+    """
+    if path.parent != history_dir or path.name == LIVE_HISTORY_FILE.name:
+        raise ReportsError(f"Arhiva mora biti datoteka izravno u {history_dir} (ne živi {LIVE_HISTORY_FILE.name}).")
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            raise ReportsError(f"{path} nije obična datoteka (simbolička poveznica ili nešto drugo).")
+        data = path.read_bytes()
+    except OSError as exc:
+        raise ReportsError(f"Arhivu {path} nije moguće pročitati ({exc.strerror}).") from None
+    jobs = tuple(line[4:].strip() for line in data.decode("ascii", "replace").splitlines() if line.startswith("job "))
+    if not jobs:
+        raise ReportsError(f"{path} ne sadrži nijedan zapis 'job'; to nije OpenDMARC HistoryFile.")
+    bad = [job for job in jobs if not JOB_ID.fullmatch(job)]
+    if bad:
+        raise ReportsError(f"{path}: neočekivane oznake poruka (job): {', '.join(bad[:5])}")
+    if len(set(jobs)) != len(jobs):
+        raise ReportsError(f"{path}: ista oznaka poruke (job) pojavljuje se više puta; uvoz se odbija.")
+    return HistoryArchive(path, hashlib.sha256(data).hexdigest(), len(data), jobs)
+
+
+def read_ledger(path: Path = LEDGER_FILE) -> dict[str, str]:
+    """SHA-256 -> series of every archive dmarclab has imported (empty if none yet)."""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeError) as exc:
+        raise ReportsError(f"Popis uvezenih arhiva {path} nije moguće pročitati ({exc}).") from None
+    ledger = {}
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) < 2 or not re.fullmatch(r"[0-9a-f]{64}", fields[0]):
+            raise ReportsError(f"{path} ima neočekivan redak: {line!r}")
+        ledger[fields[0]] = fields[1]
+    return ledger
+
+
+@dataclass(frozen=True)
+class ImportPlan:
+    archive: HistoryArchive
+    series: str
+    copy_path: Path
+    copy_exists: bool
+    messages_before: int
+
+
+def plan_import(archive: HistoryArchive, series: str, archive_dir: Path = ARCHIVE_DIR,
+                ledger_file: Path = LEDGER_FILE) -> ImportPlan:
+    """Check that the archive can be imported exactly once; nothing is changed.
+
+    Three independent guards against a double import, because the
+    behaviour of opendmarc-import with rows that already exist is NOT
+    verified (the UNIQUE KEY on messages alone is not relied on):
+    the ledger of imported SHA-256 values, the job IDs already in the
+    database, and the series copy that must be new or byte-identical.
+    """
+    check_series(series)
+    ledger = read_ledger(ledger_file)
+    if archive.sha256 in ledger:
+        raise ReportsError(f"Arhiva {archive.path} (SHA-256 {archive.sha256}) već je uvezena kao serija "
+                           f"'{ledger[archive.sha256]}'. Ponovni uvoz udvostručio bi podatke.")
+    if series in ledger.values():
+        raise ReportsError(f"Serija '{series}' već postoji u {ledger_file}; odaberite drugi naziv.")
+    copy_path = archive_dir / f"{series}.dat"
+    copy_exists = os.path.lexists(copy_path)
+    if copy_exists:
+        if not copy_path.is_file() or copy_path.is_symlink() or \
+                hashlib.sha256(copy_path.read_bytes()).hexdigest() != archive.sha256:
+            raise ReportsError(f"{copy_path} već postoji i nije ista arhiva; ništa se ne prepisuje.")
+    state = db_state()
+    if not state.database_exists or "messages" not in state.tables:
+        raise ReportsError(f"Baza {DB_NAME} ne postoji ili nema tablicu messages. Najprije: dmarc db-setup")
+    found = root_query(f"SELECT DISTINCT jobid FROM `{DB_NAME}`.messages WHERE jobid IN ("
+                       + ", ".join(f"'{job}'" for job in archive.jobs) + ");\n")
+    if found:
+        raise ReportsError("U bazi već postoje poruke s istim oznakama (job): "
+                           + ", ".join(row[0] for row in found) + ". Uvoz se odbija.")
+    return ImportPlan(archive, series, copy_path, copy_exists, message_count())
+
+
+def message_count() -> int:
+    return int(root_query(f"SELECT COUNT(*) FROM `{DB_NAME}`.messages;\n")[0][0])
+
+
+def ensure_private_dir(path: Path) -> None:
+    """Create `path` as root:root 700, or accept it only if it already is a safe directory."""
+    try:
+        path.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    except OSError as exc:
+        raise ReportsError(f"Mapu {path} nije moguće stvoriti ({exc.strerror}).") from None
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or (info.st_uid, info.st_gid) != (0, 0) or info.st_mode & 0o077:
+        raise ReportsError(f"{path} mora biti mapa root:root bez prava za grupu i ostale (700).")
+
+
+@dataclass(frozen=True)
+class ImportResult:
+    copy_path: Path
+    messages_before: int
+    messages_after: int
+    output: str
+
+
+def apply_import(plan: ImportPlan, archive_dir: Path = ARCHIVE_DIR, ledger_file: Path = LEDGER_FILE) -> ImportResult:
+    """Copy the archive, import the copy with opendmarc-import and check the row count.
+
+    The original archive is only read. The copy is root:root 600 and is
+    compared with the original's SHA-256 before it is imported. The ledger
+    is written only after the count matched; a partial import still blocks a
+    retry, because its job IDs are then in the database.
+    """
+    original = plan.archive.path.read_bytes()
+    if hashlib.sha256(original).hexdigest() != plan.archive.sha256:
+        raise ReportsError(f"{plan.archive.path} se promijenila od provjere; ništa nije uvezeno.")
+    ensure_private_dir(archive_dir)
+    if not plan.copy_exists:
+        system.create_file(plan.copy_path, original, 0o600)
+    if hashlib.sha256(plan.copy_path.read_bytes()).hexdigest() != plan.archive.sha256:
+        raise ReportsError(f"Kopija {plan.copy_path} ne odgovara izvorniku; ništa nije uvezeno.")
+
+    password = read_db_password()
+    before = message_count()
+    if before != plan.messages_before:
+        raise ReportsError(f"Broj poruka u bazi promijenio se od provjere ({plan.messages_before} -> {before}); "
+                           "ništa nije uvezeno.")
+    result = system.run(["opendmarc-import", "--verbose", f"--input={plan.copy_path}"],
+                        timeout=IMPORT_TIMEOUT, env=tool_environment(password))
+    output = redact((result.stdout + result.stderr).strip(), password)
+    after = message_count()
+    if result.returncode != 0:
+        raise ReportsError(f"opendmarc-import je završio s kodom {result.returncode} ({after - before} novih "
+                           f"poruka u bazi):\n{output}")
+    expected = len(plan.archive.jobs)
+    if after - before != expected:
+        raise ReportsError(f"opendmarc-import je dodao {after - before} poruka, a arhiva ima {expected} zapisa. "
+                           f"Serija nije upisana kao uvezena; provjerite bazu ručno.\n{output}")
+    with ledger_file.open("a", encoding="utf-8") as ledger:
+        os.chmod(ledger_file, 0o600)
+        ledger.write(f"{plan.archive.sha256} {plan.series} {plan.archive.path} {plan.copy_path}\n")
+    if hashlib.sha256(plan.archive.path.read_bytes()).hexdigest() != plan.archive.sha256:
+        raise ReportsError(f"UPOZORENJE: {plan.archive.path} se promijenila tijekom uvoza.")
+    return ImportResult(plan.copy_path, before, after, output)

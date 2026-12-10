@@ -271,3 +271,213 @@ def test_user_login_error_hides_the_password(monkeypatch, setup_host):
     with pytest.raises(reports.ReportsError) as error:
         reports.user_tables(FAKE_PASSWORD)
     assert FAKE_PASSWORD not in str(error.value)
+
+
+# --- dmarc import ---------------------------------------------------------------------------------
+
+HISTORY = (
+    "job 90179404BC\nreporter mail.primatelj.test\nreceived 1796847292\nipaddr 192.168.50.10\nfrom tvrtka.test\n"
+    "job C3CAA404BA\nreporter mail.primatelj.test\nreceived 1796847501\nipaddr 192.168.50.30\nfrom tvrtka.test\n"
+).encode()
+
+
+@pytest.fixture
+def history(tmp_path, monkeypatch):
+    """A fake /var/lib/opendmarc with one archive; the original bytes are kept for comparison."""
+    folder = tmp_path / "opendmarc"
+    folder.mkdir()
+    archive = folder / "opendmarc.dat.OLD.6073"
+    archive.write_bytes(HISTORY)
+    monkeypatch.setattr(system, "create_file", fake_create_file)
+    monkeypatch.setattr(reports, "ensure_private_dir", lambda path: path.mkdir(exist_ok=True))
+    return folder, archive
+
+
+def test_read_archive_counts_jobs_without_changing_the_file(history):
+    folder, archive = history
+    result = reports.read_archive(archive, folder)
+    assert result.jobs == ("90179404BC", "C3CAA404BA") and result.size == len(HISTORY)
+    assert archive.read_bytes() == HISTORY
+
+
+@pytest.mark.parametrize("name", ["opendmarc.dat"])
+def test_read_archive_refuses_the_live_history_file(history, name):
+    folder, _ = history
+    (folder / name).write_bytes(HISTORY)
+    with pytest.raises(reports.ReportsError, match="živi"):
+        reports.read_archive(folder / name, folder)
+
+
+def test_read_archive_refuses_files_outside_the_history_folder(history, tmp_path):
+    folder, _ = history
+    outside = tmp_path / "drugo.dat"
+    outside.write_bytes(HISTORY)
+    with pytest.raises(reports.ReportsError, match="izravno u"):
+        reports.read_archive(outside, folder)
+
+
+@pytest.mark.parametrize("content, expected", [
+    (b"reporter x\n", "nijedan zapis"),
+    (b"job A1\njob A1\n", "više puta"),
+    (b"job A1'; DROP TABLE messages; --\n", "neočekivane oznake"),
+])
+def test_read_archive_refuses_unexpected_content(history, content, expected):
+    folder, archive = history
+    archive.write_bytes(content)
+    with pytest.raises(reports.ReportsError, match=expected):
+        reports.read_archive(archive, folder)
+
+
+def test_read_archive_refuses_a_symlink(history):
+    folder, archive = history
+    link = folder / "veza.dat"
+    try:
+        link.symlink_to(archive)
+    except OSError:
+        pytest.skip("simboličke poveznice nisu dostupne na ovom sustavu")
+    with pytest.raises(reports.ReportsError, match="nije obična datoteka"):
+        reports.read_archive(link, folder)
+
+
+class FakeDb:
+    """The opendmarc database as root_query() sees it: job IDs already stored and the message count."""
+
+    def __init__(self, stored=(), count=0):
+        self.stored, self.count, self.queries = set(stored), count, []
+
+    def __call__(self, sql, secret=None, timeout=60):
+        self.queries.append(sql)
+        if "SCHEMATA" in sql:
+            return [("1",), ("1",)]
+        if sql.startswith("SHOW TABLES"):
+            return [("messages",), ("requests",)]
+        if sql.startswith("SELECT DISTINCT jobid"):
+            return [(job,) for job in sorted(self.stored) if f"'{job}'" in sql]
+        if sql.startswith("SELECT COUNT(*) FROM `opendmarc`.messages"):
+            return [(str(self.count),)]
+        raise AssertionError(f"unexpected SQL: {sql}")
+
+
+def _plan(history, db, series="none-r-0"):
+    folder, archive = history
+    return reports.plan_import(reports.read_archive(archive, folder), series, folder / "archive",
+                               folder / "archive" / "imported.txt")
+
+
+def test_plan_import_checks_the_database_without_changing_anything(history, monkeypatch):
+    db = FakeDb(count=5)
+    monkeypatch.setattr(reports, "root_query", db)
+    plan = _plan(history, db)
+    assert plan.messages_before == 5 and plan.copy_path.name == "none-r-0.dat" and not plan.copy_path.exists()
+    assert all(sql.startswith(("SELECT", "SHOW")) for sql in db.queries)
+
+
+def test_plan_import_refuses_job_ids_already_in_the_database(history, monkeypatch):
+    monkeypatch.setattr(reports, "root_query", FakeDb(stored={"C3CAA404BA"}))
+    with pytest.raises(reports.ReportsError, match="C3CAA404BA"):
+        _plan(history, None)
+
+
+def test_plan_import_refuses_an_archive_in_the_ledger(history, monkeypatch):
+    folder, archive = history
+    monkeypatch.setattr(reports, "root_query", FakeDb())
+    (folder / "archive").mkdir()
+    digest = reports.read_archive(archive, folder).sha256
+    (folder / "archive" / "imported.txt").write_text(f"{digest} none-r-0 {archive} x\n")
+    with pytest.raises(reports.ReportsError, match="već je uvezena"):
+        _plan(history, None, "druga")
+
+
+def test_plan_import_refuses_a_different_existing_copy(history, monkeypatch):
+    folder, _ = history
+    monkeypatch.setattr(reports, "root_query", FakeDb())
+    (folder / "archive").mkdir()
+    (folder / "archive" / "none-r-0.dat").write_bytes(b"job X\n")
+    with pytest.raises(reports.ReportsError, match="nije ista arhiva"):
+        _plan(history, None)
+
+
+@pytest.mark.parametrize("series", ["None-r", "../x", "", "a" * 41, "none r"])
+def test_series_names_are_restricted(series):
+    with pytest.raises(reports.ReportsError):
+        reports.check_series(series)
+
+
+def _importing(monkeypatch, db, added, returncode=0, output="imported"):
+    calls = []
+
+    def fake_run(args, timeout=15, *, input=None, env=None, cwd=None):
+        calls.append((tuple(args), env))
+        db.count += added
+        return system.CommandResult(tuple(args), returncode, f"{output} {env['OPENDMARC_PASSWORD']}", "")
+    monkeypatch.setattr(system, "run", fake_run)
+    monkeypatch.setattr(reports, "read_db_password", lambda path=None: FAKE_PASSWORD)
+    return calls
+
+
+def test_apply_import_copies_imports_counts_and_records(history, monkeypatch):
+    folder, archive = history
+    db = FakeDb(count=3)
+    monkeypatch.setattr(reports, "root_query", db)
+    plan = _plan(history, db)
+    calls = _importing(monkeypatch, db, added=2)
+    result = reports.apply_import(plan, folder / "archive", folder / "archive" / "imported.txt")
+
+    assert (result.messages_before, result.messages_after) == (3, 5)
+    (args, env), = calls
+    assert args == ("opendmarc-import", "--verbose", f"--input={plan.copy_path}")
+    assert "importstats" not in " ".join(args) and FAKE_PASSWORD not in " ".join(args)
+    assert env["OPENDMARC_PASSWORD"] == FAKE_PASSWORD and FAKE_PASSWORD not in result.output
+    assert archive.read_bytes() == HISTORY and plan.copy_path.read_bytes() == HISTORY
+    assert reports.read_ledger(folder / "archive" / "imported.txt") == {plan.archive.sha256: "none-r-0"}
+
+
+def test_apply_import_with_a_wrong_count_keeps_everything_and_writes_no_ledger(history, monkeypatch):
+    folder, archive = history
+    db = FakeDb()
+    monkeypatch.setattr(reports, "root_query", db)
+    plan = _plan(history, db)
+    _importing(monkeypatch, db, added=1)
+    with pytest.raises(reports.ReportsError, match="dodao 1 poruka, a arhiva ima 2") as error:
+        reports.apply_import(plan, folder / "archive", folder / "archive" / "imported.txt")
+    assert FAKE_PASSWORD not in str(error.value)
+    assert archive.read_bytes() == HISTORY and plan.copy_path.exists()
+    assert not (folder / "archive" / "imported.txt").exists()
+    # the job IDs now in the database still block a second attempt
+    db.stored = {"90179404BC"}
+    with pytest.raises(reports.ReportsError, match="90179404BC"):
+        _plan(history, db)
+
+
+def test_apply_import_failure_keeps_the_original(history, monkeypatch):
+    folder, archive = history
+    db = FakeDb()
+    monkeypatch.setattr(reports, "root_query", db)
+    plan = _plan(history, db)
+    _importing(monkeypatch, db, added=0, returncode=1, output="DBI connect failed")
+    with pytest.raises(reports.ReportsError, match="kodom 1"):
+        reports.apply_import(plan, folder / "archive", folder / "archive" / "imported.txt")
+    assert archive.read_bytes() == HISTORY
+
+
+def test_apply_import_refuses_an_archive_changed_after_the_check(history, monkeypatch):
+    folder, archive = history
+    db = FakeDb()
+    monkeypatch.setattr(reports, "root_query", db)
+    plan = _plan(history, db)
+    archive.write_bytes(HISTORY + b"job NEW\n")
+    monkeypatch.setattr(system, "run", lambda *a, **k: pytest.fail("must not import"))
+    with pytest.raises(reports.ReportsError, match="promijenila od provjere"):
+        reports.apply_import(plan, folder / "archive", folder / "archive" / "imported.txt")
+
+
+def test_apply_import_refuses_when_the_database_changed_after_the_check(history, monkeypatch):
+    folder, _ = history
+    db = FakeDb(count=1)
+    monkeypatch.setattr(reports, "root_query", db)
+    plan = _plan(history, db)
+    db.count = 2
+    monkeypatch.setattr(reports, "read_db_password", lambda path=None: FAKE_PASSWORD)
+    monkeypatch.setattr(system, "run", lambda *a, **k: pytest.fail("must not import"))
+    with pytest.raises(reports.ReportsError, match="promijenio se od provjere"):
+        reports.apply_import(plan, folder / "archive", folder / "archive" / "imported.txt")

@@ -14,7 +14,7 @@ import socket
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -51,12 +51,28 @@ class StatusLine:
     message: str
 
 
-def run(args: list[str], timeout: float = 15) -> CommandResult:
-    """Run a command without a shell. A non-zero exit code is returned, not raised."""
+def run(
+    args: list[str],
+    timeout: float = 15,
+    *,
+    input: str | None = None,
+    env: Mapping[str, str] | None = None,
+    cwd: Path | None = None,
+) -> CommandResult:
+    """Run a command without a shell. A non-zero exit code is returned, not raised.
+
+    `input` is written to the command's stdin and `env` is added to the
+    current environment of the child only. Both are the way to hand a secret
+    to a command without putting it into its arguments (visible in ps); for
+    the same reason they are never logged, only the arguments are.
+    """
     log.debug("Pokretanje: %s", " ".join(args))
     try:
         proc = subprocess.run(
             args,
+            input=input,
+            env=None if env is None else {**os.environ, **env},
+            cwd=cwd,
             capture_output=True,
             text=True,
             encoding="utf-8",

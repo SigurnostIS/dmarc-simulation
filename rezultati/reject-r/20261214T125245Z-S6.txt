@@ -1,0 +1,16 @@
+Scenarij: S6 – lažno ime za prikaz s domenom primatelj.test
+Vrijeme (UTC): 20261214T125245Z
+Poslužitelj: mail.primatelj.test
+MAIL FROM: napadac@primatelj.test
+RCPT TO: korisnik@primatelj.test
+Poslana poruka: 20261214T125245Z-S6.eml
+Očekivano (hipoteza, NIJE rezultat): From domena je primatelj.test (bez DMARC zapisa): DMARC none; poruka prolazi – ograničenje DMARC-a
+
+Message-ID: <179725276591.1732.3891352671354582231@primatelj.test>
+  CONNECT                                       → 220 mail.primatelj.test ESMTP Postfix (Ubuntu)
+  EHLO                                          → 250 mail.primatelj.test PIPELINING SIZE 10240000 VRFY ETRN STARTTLS ENHANCEDSTATUSCODES 8BITMIME DSN SMTPUTF8 CHUNKING
+  MAIL FROM:<napadac@primatelj.test>            → 250 2.1.0 Ok
+  RCPT TO:<korisnik@primatelj.test>             → 250 2.1.5 Ok
+  DATA                                          → 250 2.0.0 Ok: queued as C68EB4050D
+SMTP: poslužitelj je PRIHVATIO poruku.
+Stvarni rezultat provjeriti na Receiveru: Authentication-Results u sandučiću, mail.log i postqueue (vidi docs/scenarios.md).

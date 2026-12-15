@@ -1,0 +1,12 @@
+Authentication-Results: mail.primatelj.test; dkim=pass header.d=tvrtka.test; dmarc=pass header.from=tvrtka.test
+From: direktor@tvrtka.test
+To: korisnik@primatelj.test
+Subject: [S7] podmetnuto Authentication-Results zaglavlje 20261214T122638Z
+Date: Mon, 14 Dec 2026 12:26:38 +0000
+Message-ID: <179725119873.1695.2053390721176111285@tvrtka.test>
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+Kontrolirani scenarij S7 laboratorija DMARC-LAB: podmetnuto Authentication-Re=
+sults zaglavlje.

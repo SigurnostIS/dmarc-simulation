@@ -1,0 +1,47 @@
+{
+  "source": "observed: Authentication-Results header written by the mail server",
+  "recorded_at": "2026-12-14T12:17:03+00:00",
+  "server": "mail.primatelj.test",
+  "mailbox": "korisnik",
+  "uid": "64",
+  "message": {
+    "from": "direktor@tvrtka.test",
+    "to": "korisnik@primatelj.test",
+    "subject": "[S3] From direktor@tvrtka.test, omotnica napadac@primatelj.test 20261214T121621Z",
+    "date": "Mon, 14 Dec 2026 12:16:21 +0000",
+    "message_id": "<179725058187.1658.3596215610308953906@tvrtka.test>",
+    "return_path": "<napadac@primatelj.test>"
+  },
+  "authentication_results": [
+    {
+      "authserv_id": "mail.primatelj.test",
+      "trusted": true,
+      "results": [
+        {
+          "method": "dmarc",
+          "result": "fail",
+          "properties": {
+            "header.from": "tvrtka.test"
+          },
+          "reason": null
+        }
+      ],
+      "raw": "mail.primatelj.test; dmarc=fail (p=none dis=none) header.from=tvrtka.test"
+    },
+    {
+      "authserv_id": "mail.primatelj.test",
+      "trusted": true,
+      "results": [
+        {
+          "method": "spf",
+          "result": "none",
+          "properties": {
+            "smtp.mailfrom": "primatelj.test"
+          },
+          "reason": null
+        }
+      ],
+      "raw": "mail.primatelj.test; spf=none smtp.mailfrom=primatelj.test"
+    }
+  ]
+}

@@ -1,0 +1,47 @@
+{
+  "source": "observed: Authentication-Results header written by the mail server",
+  "recorded_at": "2026-12-14T12:17:03+00:00",
+  "server": "mail.primatelj.test",
+  "mailbox": "korisnik",
+  "uid": "67",
+  "message": {
+    "from": "\"direktor@tvrtka.test\" <napadac@primatelj.test>",
+    "to": "korisnik@primatelj.test",
+    "subject": "[S6] lažno ime za prikaz s domenom primatelj.test 20261214T121631Z",
+    "date": "Mon, 14 Dec 2026 12:16:31 +0000",
+    "message_id": "<179725059182.1664.11971682401026066355@primatelj.test>",
+    "return_path": "<napadac@primatelj.test>"
+  },
+  "authentication_results": [
+    {
+      "authserv_id": "mail.primatelj.test",
+      "trusted": true,
+      "results": [
+        {
+          "method": "dmarc",
+          "result": "none",
+          "properties": {
+            "header.from": "primatelj.test"
+          },
+          "reason": null
+        }
+      ],
+      "raw": "mail.primatelj.test; dmarc=none (p=none dis=none) header.from=primatelj.test"
+    },
+    {
+      "authserv_id": "mail.primatelj.test",
+      "trusted": true,
+      "results": [
+        {
+          "method": "spf",
+          "result": "none",
+          "properties": {
+            "smtp.mailfrom": "primatelj.test"
+          },
+          "reason": null
+        }
+      ],
+      "raw": "mail.primatelj.test; spf=none smtp.mailfrom=primatelj.test"
+    }
+  ]
+}

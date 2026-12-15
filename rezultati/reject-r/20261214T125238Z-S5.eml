@@ -1,0 +1,22 @@
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/simple; d=tvrtka.test; s=mail;
+	t=1797244332; bh=B2+aUU+VVMYCl5Utq8CGwAi8nS+t/1npIt828gfBoSY=;
+	h=From:To:Subject:Date:From;
+	b=kwrAug0IiamomlPayu3gIliyjs2BUuX8kzzIB4V3PE6o3yIuL+8U5AJbB4+SRjZ7R
+	 FRr4AvEJXPZxRPvbZ4LIcn8yKY0zX1AhenB3I54ZmFLaLBvwVOpZqzqCd1SHGiD2QK
+	 WmVxPlQnphiRGnkIPyMJSMyJVwzs+kPvVBp3q+ZoAz5SSDkMKPB+ppq2ireILM7Nho
+	 HbIaAHN+TPB4+v2WU/O8bJ0sf15Wy1K6m9gokaoz3qWyMfczdvsxoxqdvI58p/Ob6S
+	 l7K7ov6OMgBoretMsbnC9Rp93SRoE4BRm1Shkp+xQZgy2yUkIyfZ7CtOKtM9JIgalY
+	 ufZyrxJaatoBQ==
+Received: from mail.tvrtka.test (mail.tvrtka.test [192.168.50.10])
+	by mail.tvrtka.test (Postfix) with ESMTP id 4E0F3404AC
+	for <korisnik@primatelj.test>; Mon, 14 Dec 2026 10:32:12 +0000 (UTC)
+From: zaposlenik@tvrtka.test
+To: korisnik@primatelj.test
+Subject: [S1] legitimna poruka Sendera 20261214T103212Z
+Date: Mon, 14 Dec 2026 10:32:12 +0000
+Message-ID: <179724433221.1361.9013321054351246320@tvrtka.test>
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+Kontrolirani scenarij S1 laboratorija DMARC-LAB: legitimna poruka Sendera.

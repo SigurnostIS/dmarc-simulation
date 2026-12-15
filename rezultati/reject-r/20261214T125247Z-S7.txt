@@ -1,0 +1,16 @@
+Scenarij: S7 – podmetnuto Authentication-Results zaglavlje
+Vrijeme (UTC): 20261214T125247Z
+Poslužitelj: mail.primatelj.test
+MAIL FROM: direktor@tvrtka.test
+RCPT TO: korisnik@primatelj.test
+Poslana poruka: 20261214T125247Z-S7.eml
+Očekivano (hipoteza, NIJE rezultat): bez zaštite: provjeriti vjeruje li OpenDMARC lažnom dkim=pass; sa zaštitom (dkim configure --remove-ar): lažno zaglavlje uklonjeno, DMARC fail
+
+Message-ID: <179725276772.1734.11040493917106348564@tvrtka.test>
+  CONNECT                                       → 220 mail.primatelj.test ESMTP Postfix (Ubuntu)
+  EHLO                                          → 250 mail.primatelj.test PIPELINING SIZE 10240000 VRFY ETRN STARTTLS ENHANCEDSTATUSCODES 8BITMIME DSN SMTPUTF8 CHUNKING
+  MAIL FROM:<direktor@tvrtka.test>              → 250 2.1.0 Ok
+  RCPT TO:<korisnik@primatelj.test>             → 250 2.1.5 Ok
+  DATA                                          → 550 5.7.1 rejected by DMARC policy for tvrtka.test
+SMTP: poslužitelj NIJE prihvatio poruku.
+Stvarni rezultat provjeriti na Receiveru: Authentication-Results u sandučiću, mail.log i postqueue (vidi docs/scenarios.md).

@@ -1,0 +1,16 @@
+Scenarij: S4 – potpisana poruka s izmijenjenim tijelom
+Vrijeme (UTC): 20261214T121626Z
+Poslužitelj: mail.primatelj.test
+MAIL FROM: zaposlenik@tvrtka.test
+RCPT TO: korisnik@primatelj.test
+Poslana poruka: 20261214T121626Z-S4.eml
+Očekivano (hipoteza, NIJE rezultat): DKIM fail (tijelo izmijenjeno nakon potpisa), SPF fail, DMARC fail
+
+Message-ID: <179724211331.1258.17659843504294660969@tvrtka.test>
+  CONNECT                                       → 220 mail.primatelj.test ESMTP Postfix (Ubuntu)
+  EHLO                                          → 250 mail.primatelj.test PIPELINING SIZE 10240000 VRFY ETRN STARTTLS ENHANCEDSTATUSCODES 8BITMIME DSN SMTPUTF8 CHUNKING
+  MAIL FROM:<zaposlenik@tvrtka.test>            → 250 2.1.0 Ok
+  RCPT TO:<korisnik@primatelj.test>             → 250 2.1.5 Ok
+  DATA                                          → 250 2.0.0 Ok: queued as 852B640507
+SMTP: poslužitelj je PRIHVATIO poruku.
+Stvarni rezultat provjeriti na Receiveru: Authentication-Results u sandučiću, mail.log i postqueue (vidi docs/scenarios.md).

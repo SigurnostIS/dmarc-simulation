@@ -1,0 +1,16 @@
+Scenarij: S3 – From direktor@tvrtka.test, omotnica napadac@primatelj.test
+Vrijeme (UTC): 20261214T130025Z
+Poslužitelj: mail.primatelj.test
+MAIL FROM: napadac@primatelj.test
+RCPT TO: korisnik@primatelj.test
+Poslana poruka: 20261214T130025Z-S3.eml
+Očekivano (hipoteza, NIJE rezultat): SPF za primatelj.test nije usklađen s From tvrtka.test, DKIM none, DMARC fail
+
+Message-ID: <179725322589.1748.9599930061936085852@tvrtka.test>
+  CONNECT                                       → 220 mail.primatelj.test ESMTP Postfix (Ubuntu)
+  EHLO                                          → 250 mail.primatelj.test PIPELINING SIZE 10240000 VRFY ETRN STARTTLS ENHANCEDSTATUSCODES 8BITMIME DSN SMTPUTF8 CHUNKING
+  MAIL FROM:<napadac@primatelj.test>            → 250 2.1.0 Ok
+  RCPT TO:<korisnik@primatelj.test>             → 250 2.1.5 Ok
+  DATA                                          → 550 5.7.1 rejected by DMARC policy for tvrtka.test
+SMTP: poslužitelj NIJE prihvatio poruku.
+Stvarni rezultat provjeriti na Receiveru: Authentication-Results u sandučiću, mail.log i postqueue (vidi docs/scenarios.md).

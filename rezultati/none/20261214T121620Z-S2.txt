@@ -1,0 +1,16 @@
+Scenarij: S2 – izravni spoof direktor@tvrtka.test s Testera
+Vrijeme (UTC): 20261214T121620Z
+Poslužitelj: mail.primatelj.test
+MAIL FROM: direktor@tvrtka.test
+RCPT TO: korisnik@primatelj.test
+Poslana poruka: 20261214T121620Z-S2.eml
+Očekivano (hipoteza, NIJE rezultat): SPF fail, DKIM none, DMARC fail; ishod ovisi o p= (none: isporuka, quarantine: hold, reject: 5xx)
+
+Message-ID: <179725058010.1656.12721280554775806923@tvrtka.test>
+  CONNECT                                       → 220 mail.primatelj.test ESMTP Postfix (Ubuntu)
+  EHLO                                          → 250 mail.primatelj.test PIPELINING SIZE 10240000 VRFY ETRN STARTTLS ENHANCEDSTATUSCODES 8BITMIME DSN SMTPUTF8 CHUNKING
+  MAIL FROM:<direktor@tvrtka.test>              → 250 2.1.0 Ok
+  RCPT TO:<korisnik@primatelj.test>             → 250 2.1.5 Ok
+  DATA                                          → 250 2.0.0 Ok: queued as 0B8B640507
+SMTP: poslužitelj je PRIHVATIO poruku.
+Stvarni rezultat provjeriti na Receiveru: Authentication-Results u sandučiću, mail.log i postqueue (vidi docs/scenarios.md).

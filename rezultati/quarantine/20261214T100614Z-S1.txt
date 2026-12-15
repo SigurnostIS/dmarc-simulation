@@ -1,0 +1,16 @@
+Scenarij: S1 – legitimna poruka Sendera
+Vrijeme (UTC): 20261214T100614Z
+Poslužitelj: mail.tvrtka.test
+MAIL FROM: zaposlenik@tvrtka.test
+RCPT TO: korisnik@primatelj.test
+Poslana poruka: 20261214T100614Z-S1.eml
+Očekivano (hipoteza, NIJE rezultat): SPF pass (192.168.50.10), DKIM pass (d=tvrtka.test), DMARC pass; isporučena
+
+Message-ID: <179724277448.1288.1613599587568608251@tvrtka.test>
+  CONNECT                                       → 220 mail.tvrtka.test ESMTP Postfix (Ubuntu)
+  EHLO                                          → 250 mail.tvrtka.test PIPELINING SIZE 10240000 VRFY ETRN STARTTLS ENHANCEDSTATUSCODES 8BITMIME DSN SMTPUTF8 CHUNKING
+  MAIL FROM:<zaposlenik@tvrtka.test>            → 250 2.1.0 Ok
+  RCPT TO:<korisnik@primatelj.test>             → 250 2.1.5 Ok
+  DATA                                          → 250 2.0.0 Ok: queued as 8CED8404F3
+SMTP: poslužitelj je PRIHVATIO poruku.
+Stvarni rezultat provjeriti na Receiveru: Authentication-Results u sandučiću, mail.log i postqueue (vidi docs/scenarios.md).

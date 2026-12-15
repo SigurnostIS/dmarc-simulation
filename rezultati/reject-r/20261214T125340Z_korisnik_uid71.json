@@ -1,0 +1,72 @@
+{
+  "source": "observed: Authentication-Results header written by the mail server",
+  "recorded_at": "2026-12-14T12:53:40+00:00",
+  "server": "mail.primatelj.test",
+  "mailbox": "korisnik",
+  "uid": "71",
+  "message": {
+    "from": "zaposlenik@tvrtka.test",
+    "to": "korisnik@primatelj.test",
+    "subject": "[S1] legitimna poruka Sendera 20261214T100614Z",
+    "date": "Mon, 14 Dec 2026 10:06:14 +0000",
+    "message_id": "<179724277448.1288.1613599587568608251@tvrtka.test>",
+    "return_path": "<zaposlenik@tvrtka.test>"
+  },
+  "authentication_results": [
+    {
+      "authserv_id": "mail.primatelj.test",
+      "trusted": true,
+      "results": [
+        {
+          "method": "dmarc",
+          "result": "pass",
+          "properties": {
+            "header.from": "tvrtka.test"
+          },
+          "reason": null
+        }
+      ],
+      "raw": "mail.primatelj.test; dmarc=pass (p=quarantine dis=none) header.from=tvrtka.test"
+    },
+    {
+      "authserv_id": "mail.primatelj.test",
+      "trusted": true,
+      "results": [
+        {
+          "method": "spf",
+          "result": "fail",
+          "properties": {
+            "smtp.mailfrom": "tvrtka.test"
+          },
+          "reason": null
+        }
+      ],
+      "raw": "mail.primatelj.test; spf=fail smtp.mailfrom=tvrtka.test"
+    },
+    {
+      "authserv_id": "mail.primatelj.test",
+      "trusted": true,
+      "results": [
+        {
+          "method": "dkim",
+          "result": "pass",
+          "properties": {
+            "header.d": "tvrtka.test",
+            "header.i": "@tvrtka.test",
+            "header.a": "rsa-sha256",
+            "header.s": "mail",
+            "header.b": "dhvsG0y0"
+          },
+          "reason": null
+        },
+        {
+          "method": "dkim-atps",
+          "result": "neutral",
+          "properties": {},
+          "reason": null
+        }
+      ],
+      "raw": "mail.primatelj.test; dkim=pass (2048-bit key; unprotected) header.d=tvrtka.test header.i=@tvrtka.test header.a=rsa-sha256 header.s=mail header.b=dhvsG0y0; dkim-atps=neutral"
+    }
+  ]
+}

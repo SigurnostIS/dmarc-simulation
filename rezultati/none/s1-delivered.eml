@@ -1,0 +1,33 @@
+Return-Path: <zaposlenik@tvrtka.test>
+X-Original-To: korisnik@primatelj.test
+Delivered-To: korisnik@primatelj.test
+Authentication-Results: mail.primatelj.test; dmarc=pass (p=none dis=none) header.from=tvrtka.test
+Authentication-Results: mail.primatelj.test; spf=pass smtp.mailfrom=tvrtka.test
+Authentication-Results: mail.primatelj.test;
+	dkim=pass (2048-bit key; unprotected) header.d=tvrtka.test header.i=@tvrtka.test header.a=rsa-sha256 header.s=mail header.b=CeHirAuw;
+	dkim-atps=neutral
+Received: from mail.tvrtka.test (mail.tvrtka.test [192.168.50.10])
+	by mail.primatelj.test (Postfix) with ESMTPS id E891140507
+	for <korisnik@primatelj.test>; Mon, 14 Dec 2026 12:15:42 +0000 (UTC)
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/simple; d=tvrtka.test; s=mail;
+	t=1797242113; bh=B2+aUU+VVMYCl5Utq8CGwAi8nS+t/1npIt828gfBoSY=;
+	h=From:To:Subject:Date:From;
+	b=CeHirAuwvzkm1wT64iJX6WpMOH4Z4KO4f4fKUyvnp/8JEyKRca57E5fMgV9TmSIrv
+	 ja/6d45mXOdOrwA7e1/YaMgFPeHm2yauY2zDQ/CaycmV4R0JtM5XqbWFZxmdi7b3Tv
+	 sqzSXwqn0kQkeKPMGt9hzEVXbTq13XbOghX6n5GIJPadE2sY8vk9EnEdPQc0G9e1Gb
+	 iHsV5AsI5WVkWcaejNlH1uH0QkxHRYvSTGECh5c91ISv+9zW9EiltjyB9mmigh0N4W
+	 bG2qnYe7V1GJNTtKbd5bpGM7b0vfDYZQhStVuoCZoX02TQcGqCegmNeVX8o/DUFpza
+	 BNd1/hL83kgqg==
+Received: from mail.tvrtka.test (mail.tvrtka.test [192.168.50.10])
+	by mail.tvrtka.test (Postfix) with ESMTP id 62F72404F3
+	for <korisnik@primatelj.test>; Mon, 14 Dec 2026 09:55:13 +0000 (UTC)
+From: zaposlenik@tvrtka.test
+To: korisnik@primatelj.test
+Subject: [S1] legitimna poruka Sendera 20261214T095513Z
+Date: Mon, 14 Dec 2026 09:55:13 +0000
+Message-ID: <179724211331.1258.17659843504294660969@tvrtka.test>
+Content-Type: text/plain; charset="utf-8"
+Content-Transfer-Encoding: quoted-printable
+MIME-Version: 1.0
+
+Kontrolirani scenarij S1 laboratorija DMARC-LAB: legitimna poruka Sendera.

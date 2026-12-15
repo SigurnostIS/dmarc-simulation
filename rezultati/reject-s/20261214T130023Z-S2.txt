@@ -1,0 +1,16 @@
+Scenarij: S2 – izravni spoof direktor@tvrtka.test s Testera
+Vrijeme (UTC): 20261214T130023Z
+Poslužitelj: mail.primatelj.test
+MAIL FROM: direktor@tvrtka.test
+RCPT TO: korisnik@primatelj.test
+Poslana poruka: 20261214T130023Z-S2.eml
+Očekivano (hipoteza, NIJE rezultat): SPF fail, DKIM none, DMARC fail; ishod ovisi o p= (none: isporuka, quarantine: hold, reject: 5xx)
+
+Message-ID: <179725322390.1746.8871210111755269199@tvrtka.test>
+  CONNECT                                       → 220 mail.primatelj.test ESMTP Postfix (Ubuntu)
+  EHLO                                          → 250 mail.primatelj.test PIPELINING SIZE 10240000 VRFY ETRN STARTTLS ENHANCEDSTATUSCODES 8BITMIME DSN SMTPUTF8 CHUNKING
+  MAIL FROM:<direktor@tvrtka.test>              → 250 2.1.0 Ok
+  RCPT TO:<korisnik@primatelj.test>             → 250 2.1.5 Ok
+  DATA                                          → 550 5.7.1 rejected by DMARC policy for tvrtka.test
+SMTP: poslužitelj NIJE prihvatio poruku.
+Stvarni rezultat provjeriti na Receiveru: Authentication-Results u sandučiću, mail.log i postqueue (vidi docs/scenarios.md).

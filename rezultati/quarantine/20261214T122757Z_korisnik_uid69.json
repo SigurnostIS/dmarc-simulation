@@ -1,0 +1,47 @@
+{
+  "source": "observed: Authentication-Results header written by the mail server",
+  "recorded_at": "2026-12-14T12:27:57+00:00",
+  "server": "mail.primatelj.test",
+  "mailbox": "korisnik",
+  "uid": "69",
+  "message": {
+    "from": "zaposlenik@prodaja.tvrtka.test",
+    "to": "korisnik@primatelj.test",
+    "subject": " [S8] From poddomene prodaja.tvrtka.test s legitimnog Sendera 20261214T095739Z",
+    "date": "Mon, 14 Dec 2026 09:57:39 +0000",
+    "message_id": "<179724225987.1269.7803300379078982683@tvrtka.test>",
+    "return_path": "<zaposlenik@tvrtka.test>"
+  },
+  "authentication_results": [
+    {
+      "authserv_id": "mail.primatelj.test",
+      "trusted": true,
+      "results": [
+        {
+          "method": "dmarc",
+          "result": "none",
+          "properties": {
+            "header.from": "prodaja.tvrtka.test"
+          },
+          "reason": null
+        }
+      ],
+      "raw": "mail.primatelj.test; dmarc=none (p=none dis=none) header.from=prodaja.tvrtka.test"
+    },
+    {
+      "authserv_id": "mail.primatelj.test",
+      "trusted": true,
+      "results": [
+        {
+          "method": "spf",
+          "result": "pass",
+          "properties": {
+            "smtp.mailfrom": "tvrtka.test"
+          },
+          "reason": null
+        }
+      ],
+      "raw": "mail.primatelj.test; spf=pass smtp.mailfrom=tvrtka.test"
+    }
+  ]
+}
